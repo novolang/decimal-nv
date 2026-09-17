@@ -1,0 +1,187 @@
+// decconv.nv — the borders: `Int` on one side, `Float` on the other,
+// and a different kind of loss at each.
+//
+// `Int` IS EXACT IN ONE DIRECTION.  Every `Int` is a decimal number
+// with an exponent of 0, so `from_int` never loses anything and never
+// fails.  The other direction can lose two different things and the
+// two have separate functions, because they need separate answers: a
+// number with a fractional part, and a number too large for a 64-bit
+// integer.
+//
+// `Float` IS NEVER WHAT IT LOOKS LIKE.  A binary floating-point number
+// is a sum of powers of two, so no `Float` is exactly `0.1`; the
+// nearest one is
+// `0.1000000000000000055511151231257827021181583404541015625`, and
+// that long string IS the value, exactly, with no rounding anywhere.
+// That is what `from_float_exact` answers, and it is the honest
+// conversion: every finite `Float` has an exact decimal value, and
+// this function is the one that produces it.
+//
+// It is also almost never what a caller wants, which is why
+// `from_float_round` sits beside it and takes a context.  A program
+// reading `0.1` out of a JSON document that parsed it into a `Float`
+// wants the shortest decimal that reads back as that `Float` — and
+// what it should actually do is read the text rather than the
+// `Float`, which is why `dectext.parse` is the function this module's
+// comment points at first.
+//
+// THE RULE THE BORDER EXISTS FOR.  A monetary amount must not travel
+// through a `Float` at all.  Not as an intermediate, not "just for
+// the multiplication", not in a JSON number.  The conversions here are
+// for data that is already on the other side and has to be brought
+// across; they are not a bridge to compute over.
+
+// This integer as a decimal number with an exponent of 0.
+//
+// Exact, total, and no context: every `Int` is representable.
+//
+// ```novo
+// use decconv
+// use dectext
+//
+// fn main() [io]
+//     println(dectext.to_sci_string(decconv.from_int(-42)))   // -42
+// ```
+pub fn from_int(value: Int) -> Decimal
+    todo("decimal-nv.decconv.from_int")
+
+// The integer this number equals, or a fault naming why it does not.
+//
+// `DecNotConvertible` when the number has a non-zero fractional part,
+// and when it is an infinity or a NaN.  `DecOverflow` when the value
+// is outside the range of a 64-bit signed integer, with the
+// adjusted exponent carried so the message can say how far outside.
+// Nothing is rounded: this is the conversion that refuses.
+//
+// ```novo
+// use decconv
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("42.5")
+//         Err(e) => println(e.message())
+//         Ok(d)  =>
+//             match decconv.to_int_exact(d)
+//                 Ok(n)  => println("${n}")
+//                 Err(e) => println(e.message())   // not convertible
+// ```
+pub fn to_int_exact(d: Decimal) -> Result<Int, DecFault>
+    todo("decimal-nv.decconv.to_int_exact")
+
+// The integer this number rounds to under the context's rounding mode.
+//
+// The specification's `round-to-integral-value` followed by a
+// conversion, so the mode in the context is what decides a tie.  Still
+// `DecNotConvertible` for an infinity or a NaN and `DecOverflow` for a
+// value outside the 64-bit range — a rounding mode does not make those
+// representable.  The outcome's flags say whether anything was
+// discarded.
+//
+// ```novo
+// use decconv
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("42.5")
+//         Err(e) => println(e.message())
+//         Ok(d)  =>
+//             match decconv.to_int_rounded(deccontext.extended(), d)
+//                 Ok(n)  => println("${n}")   // 42, by round-half-even
+//                 Err(e) => println(e.message())
+// ```
+pub fn to_int_rounded(ctx: DecContext, d: Decimal) -> Result<Int, DecFault>
+    todo("decimal-nv.decconv.to_int_rounded")
+
+// The EXACT decimal value of this binary floating-point number.
+//
+// Every finite `Float` is a sum of powers of two and therefore has an
+// exact finite decimal value, which can be long: `0.1` as a `Float`
+// converts to a 55-digit number.  Nothing is rounded here and no
+// context is consulted, so this is the function that shows a caller
+// what a `Float` actually held.
+//
+// An infinity converts to an infinity and a NaN to a quiet NaN, so it
+// cannot fail.
+//
+// ```novo
+// use decconv
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.digit_count(decconv.from_float_exact(0.1))}")   // 55
+// ```
+pub fn from_float_exact(value: Float) -> Decimal
+    todo("decimal-nv.decconv.from_float_exact")
+
+// The binary floating-point number brought inside a context.
+//
+// `from_float_exact` followed by a rounding to the context's
+// precision, so the outcome's flags carry `inexact` and `rounded`
+// whenever the exact value was longer — which for a `Float` that came
+// from decimal text is almost always.
+//
+// A caller that still has the TEXT should call `dectext.parse` on it
+// instead.  This function is for data that arrived as a `Float` and
+// has no text behind it any more.
+//
+// ```novo
+// use decconv
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match decconv.from_float_round(deccontext.extended(), 0.1)
+//         Ok(o)  => println("${dectext.to_sci_string(o.value)} ${o.flags.inexact}")   // 0.100000000 true
+//         Err(e) => println(e.message())
+// ```
+pub fn from_float_round(ctx: DecContext, value: Float) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decconv.from_float_round")
+
+// The nearest binary floating-point number to this decimal.
+//
+// Correctly rounded to nearest with ties to even, which is what IEEE
+// 754 requires of a conversion.  It is inexact whenever the decimal
+// value is not a sum of powers of two, and the outcome's `flags` say
+// so — but the VALUE is a `Float`, so a caller that ignores the flags
+// has silently left exact arithmetic, which is the mistake this
+// package exists to make visible.
+//
+// An out-of-range value converts to an infinity and raises overflow
+// rather than failing, because that is what the binary format does.
+//
+// ```novo
+// use decconv
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("0.1")
+//         Err(e) => println(e.message())
+//         Ok(d)  =>
+//             match decconv.to_float(deccontext.extended(), d)
+//                 Ok(f)  => println("${f}")
+//                 Err(e) => println(e.message())
+// ```
+pub fn to_float(ctx: DecContext, d: Decimal) -> Result<Float, DecFault>
+    todo("decimal-nv.decconv.to_float")
+
+// Whether this decimal converts to a `Float` with no loss.
+//
+// True when the value is a sum of powers of two inside the binary
+// format's range, which for the numbers a ledger holds is almost never
+// — `0.1`, `0.2` and `0.3` are all false.  It is the cheap check a
+// caller makes before handing an amount to an interface that only
+// speaks `Float`.
+//
+// ```novo
+// use decconv
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("0.1")
+//         Err(e) => println(e.message())
+//         Ok(d)  => println("${decconv.is_float_exact(d)}")   // false
+// ```
+pub fn is_float_exact(d: Decimal) -> Bool
+    todo("decimal-nv.decconv.is_float_exact")

@@ -1,0 +1,162 @@
+// deccontext_tests.nv — the context is the calculation's settings, and
+// they are a value rather than a global.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.deccontext.<fn>`.  What is asserted is that the two
+// default contexts are the specification's, that every `with_` form
+// changes one field and no other, and that a context which describes
+// no arithmetic says so where it is built.
+
+use std.test
+use deccontext
+use decnum
+
+@test
+fn test_the_two_default_contexts_are_the_specifications() [io]
+    // The specification defines exactly two: basic, which traps, and
+    // extended, which flags.  Their precision is the same and their
+    // rounding and traps are not.
+    test.case("basic: nine digits, round-half-up, and the hard conditions trapped")
+    let b = deccontext.basic()
+    test.assert(b.precision == 9)
+    test.assert_eq_str(deccontext.rounding_name(b.rounding), "round-half-up")
+    test.assert(b.traps.division_by_zero)
+    test.assert(b.traps.invalid_operation)
+    test.assert(b.traps.overflow)
+    test.assert(b.traps.underflow)
+
+    test.case("basic does NOT trap the three that fire on ordinary arithmetic")
+    test.assert(not b.traps.inexact)
+    test.assert(not b.traps.rounded)
+    test.assert(not b.traps.subnormal)
+
+    test.case("extended: nine digits, round-half-even, nothing trapped at all")
+    let x = deccontext.extended()
+    test.assert(x.precision == 9)
+    test.assert_eq_str(deccontext.rounding_name(x.rounding), "round-half-even")
+    test.assert(not deccontext.any_flag(x.traps))
+
+@test
+fn test_the_money_context_refuses_what_it_cannot_represent() [io]
+    // The reason this constructor exists: a currency amount is exact,
+    // so an inexact result is a fault and not a value.
+    test.case("money traps inexact, which no default context does")
+    let m = deccontext.money(2)
+    test.assert(m.traps.inexact)
+    test.assert_eq_str(deccontext.rounding_name(m.rounding), "round-half-up")
+
+@test
+fn test_every_with_form_changes_one_field_and_leaves_the_rest() [io]
+    let base = deccontext.extended()
+
+    test.case("with_precision")
+    let p = deccontext.with_precision(base, 34)
+    test.assert(p.precision == 34)
+    test.assert(p.emax == base.emax)
+
+    test.case("with_rounding")
+    let r = deccontext.with_rounding(base, DecRoundCeiling)
+    test.assert_eq_str(deccontext.rounding_name(r.rounding), "round-ceiling")
+    test.assert(r.precision == base.precision)
+
+    test.case("with_exponent_range")
+    let e = deccontext.with_exponent_range(base, -6143, 6144)
+    test.assert(e.emin == -6143)
+    test.assert(e.emax == 6144)
+
+    test.case("with_clamp")
+    test.assert(deccontext.with_clamp(base, true).clamp)
+
+    test.case("trapping replaces the whole trap set")
+    match deccontext.flag_named(deccontext.no_flags(), "inexact")
+        None    => test.fail("inexact is one of the eight conditions")
+        Some(f) =>
+            let t = deccontext.trapping(base, f)
+            test.assert(t.traps.inexact)
+            test.assert(not t.traps.overflow)
+
+@test
+fn test_a_context_that_describes_no_arithmetic_says_so_where_it_is_built() [io]
+    // A configuration mistake found at start-up, with the field
+    // named, is worth much more than the same mistake found as a
+    // stream of identical failures at every call site.
+    test.case("a precision below 1 is not an arithmetic")
+    match deccontext.check(deccontext.with_precision(deccontext.extended(), 0))
+        None    => test.fail("precision 0 keeps no digits")
+        Some(_) => test.assert(true)
+
+    test.case("an emin above its emax is not an arithmetic either")
+    match deccontext.check(deccontext.with_exponent_range(deccontext.extended(), 10, -10))
+        None    => test.fail("an empty exponent range holds no number")
+        Some(_) => test.assert(true)
+
+    test.case("and a usable context answers None")
+    test.assert_none(deccontext.check(deccontext.extended()))
+
+@test
+fn test_the_flag_set_is_the_same_type_at_both_ends() [io]
+    // The eight conditions a context arms and the eight an operation
+    // raised are the same eight names, so they are the same type.
+    test.case("nothing is set to begin with")
+    let none_set = deccontext.no_flags()
+    test.assert(not deccontext.any_flag(none_set))
+    test.assert(list.len(deccontext.flag_names(none_set)) == 0)
+
+    test.case("a condition set by name reads back under that name")
+    match deccontext.flag_named(none_set, "rounded")
+        None    => test.fail("rounded is one of the eight")
+        Some(f) =>
+            test.assert(f.rounded)
+            test.assert(deccontext.any_flag(f))
+            test.assert(list.len(deccontext.flag_names(f)) == 1)
+
+    test.case("a name that is not one of the eight is None, not a default")
+    test.assert_none(deccontext.flag_named(none_set, "nearly"))
+
+@test
+fn test_merge_flags_is_how_a_calculation_accumulates_its_conditions() [io]
+    // The specification's context accumulates flags across a whole
+    // calculation.  Here the flags come out with each result, so the
+    // accumulation is explicit.
+    test.case("merging two singletons gives both")
+    match deccontext.flag_named(deccontext.no_flags(), "inexact")
+        None    => test.fail("inexact is one of the eight")
+        Some(a) =>
+            match deccontext.flag_named(deccontext.no_flags(), "rounded")
+                None    => test.fail("rounded is one of the eight")
+                Some(b) =>
+                    let both = deccontext.merge_flags(a, b)
+                    test.assert(both.inexact)
+                    test.assert(both.rounded)
+                    test.assert(list.len(deccontext.flag_names(both)) == 2)
+
+@test
+fn test_an_exact_outcome_carries_the_value_and_no_condition() [io]
+    test.case("deccontext.exact is what an operation that raised nothing answers")
+    let o = deccontext.exact(decnum.one())
+    test.assert(not deccontext.any_flag(o.flags))
+    test.assert(decnum.digit_count(o.value) == 1)
+
+@test
+fn test_every_rounding_mode_has_a_name_and_reads_back_from_it() [io]
+    // A mode read out of configuration must round-trip, and a
+    // spelling the specification does not use must be None rather
+    // than a default: silently using half-even where the operator
+    // asked for half-up is the failure this package exists to stop.
+    test.case("the eight names are the specification's")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundCeiling), "round-ceiling")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundDown), "round-down")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundFloor), "round-floor")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundHalfDown), "round-half-down")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundHalfEven), "round-half-even")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundHalfUp), "round-half-up")
+    test.assert_eq_str(deccontext.rounding_name(DecRoundUp), "round-up")
+    test.assert_eq_str(deccontext.rounding_name(DecRound05Up), "round-05up")
+
+    test.case("and each one reads back")
+    match deccontext.rounding_named("round-half-up")
+        None    => test.fail("round-half-up is a mode")
+        Some(m) => test.assert_eq_str(deccontext.rounding_name(m), "round-half-up")
+
+    test.case("an unknown spelling is None")
+    test.assert_none(deccontext.rounding_named("banker's"))

@@ -1,0 +1,443 @@
+// deccontext.nv — the context: the value that decides what every
+// arithmetic operation in this package does.
+//
+// WHY ARITHMETIC TAKES A CONTEXT.  In binary floating point the
+// working precision is a property of the type: a `Float` has 53 bits
+// of significand and nothing a program writes can change that.  In
+// decimal arithmetic it is a property of the CONTEXT, and the General
+// Decimal Arithmetic Specification is written that way throughout: a
+// context holds the number of significant digits results are rounded
+// to, the rounding mode, the exponent range, the flags conditions have
+// raised, and which conditions are armed as traps.  Every operation in
+// the specification takes one.
+//
+// So every operation here takes one too, as its FIRST argument, and no
+// operation reads a default from anywhere.  Two consequences a caller
+// should know about.  A ledger that must round half-up to two places
+// and a statistics run that wants 34 digits and half-even can share a
+// process, because neither can reach the other's settings.  And a
+// review can answer "what precision does this calculation use" by
+// reading the call, which is not true of any language whose decimal
+// type carries a global.
+//
+// WHY THE FLAGS COME BACK WITH THE VALUE INSTEAD OF STAYING IN THE
+// CONTEXT.  The specification's context is mutable: an operation
+// writes its flags into the context it was given, and a caller reads
+// them afterwards.  A `core` package may not mutate — `[mutate]` is a
+// host effect — so the flags ride out on the result instead, in the
+// `DecOutcome` every operation answers.  A caller that wants the
+// specification's accumulate-and-inspect behaviour ORs the outcomes
+// together with `merge_flags`; a caller that wants a fault instead
+// arms the trap and reads the `Err`.  Nothing is lost and the context
+// is a value, which is what lets it be shared.
+//
+// WHY THERE IS ONE FLAG STRUCT AND NOT TWO.  The traps a context arms
+// and the flags an operation raised are the same eight names, so they
+// are the same type used at both ends.  `ctx.traps.inexact` is "refuse
+// an inexact result" and `outcome.flags.inexact` is "this result was
+// inexact", and a caller can hand one straight to the other.
+
+// The eight conditions of the specification, as eight booleans.
+//
+// Used twice: as the TRAPS a context arms, and as the FLAGS an
+// operation raised.  The names are the specification's own, in its
+// section "Exceptional conditions".
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let none_set = deccontext.no_flags()
+//     println("${none_set.inexact}")   // false
+// ```
+pub struct DecFlags
+    // The exponent of a result was brought inside the context's range
+    // by adding zeros to the coefficient, without changing the value.
+    clamped: Bool
+    // A finite non-zero number was divided by zero.
+    division_by_zero: Bool
+    // The result differs from the exact mathematical result.
+    inexact: Bool
+    // The operation has no defined result.
+    invalid_operation: Bool
+    // The adjusted exponent of the result is above the context's
+    // `emax`.
+    overflow: Bool
+    // Digits were discarded when the result was rounded to the
+    // context's precision, whether or not the discarded digits were
+    // zero.
+    rounded: Bool
+    // The result's adjusted exponent is below the context's `emin`.
+    subnormal: Bool
+    // The result is both subnormal and inexact.  Never set without
+    // `subnormal` and `inexact`, which is the specification's rule and
+    // the reason a subnormal exact result is not an underflow.
+    underflow: Bool
+
+// How a result that does not fit the context's precision is shortened.
+//
+// The eight modes of the specification's "rounding" section.  A
+// context carries exactly one.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     println(deccontext.rounding_name(DecRoundHalfEven))   // round-half-even
+// ```
+pub enum DecRounding
+    // Toward positive infinity: a positive result that is shortened
+    // rounds up, a negative one rounds toward zero.
+    DecRoundCeiling
+    // Toward zero.  Discarded digits are simply dropped.  This is
+    // truncation, and it is what a language's integer division does.
+    DecRoundDown
+    // Toward negative infinity.
+    DecRoundFloor
+    // To nearest; a tie rounds toward zero.
+    DecRoundHalfDown
+    // To nearest; a tie rounds so that the last retained digit is
+    // even.  The specification's default, and the mode that does not
+    // bias a long sum upward.
+    DecRoundHalfEven
+    // To nearest; a tie rounds away from zero.  The mode taught in
+    // schools, required by many tax authorities, and the reason a
+    // money context is not a scientific one.
+    DecRoundHalfUp
+    // Away from zero.
+    DecRoundUp
+    // Toward zero, unless the digit that would be discarded leaves a
+    // last retained digit of 0 or 5, in which case away from zero.
+    // It exists so that a lower-precision recalculation of a rounded
+    // value gives the same answer; the specification calls it
+    // round-05up.
+    DecRound05Up
+
+// Everything an operation needs to know beyond its operands.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.with_precision(deccontext.extended(), 28)
+//     println("${ctx.precision}")   // 28
+// ```
+pub struct DecContext
+    // How many significant digits a result is rounded to.  At least
+    // 1.  The specification allows any positive integer; a context
+    // whose precision is below 1 is refused by `check`.
+    precision: Int
+    // How a result too long for `precision` is shortened.
+    rounding: DecRounding
+    // The smallest adjusted exponent a result may have before it is
+    // subnormal.
+    emin: Int
+    // The largest adjusted exponent a result may have before it
+    // overflows.
+    emax: Int
+    // Which conditions stop the operation instead of setting a flag.
+    // A `true` here turns the matching condition into the `Err` arm of
+    // every operation that can raise it.
+    traps: DecFlags
+    // Whether the exponent of a result is limited to `emax -
+    // precision + 1`, padding the coefficient with zeros to keep the
+    // value.  The specification's "clamping", required for
+    // conversions to the IEEE 754 interchange formats and off
+    // everywhere else.
+    clamp: Bool
+
+// A result, and the conditions raising it set.
+//
+// Every operation in `decarith`, `deccompare` and `decconv` answers
+// one of these rather than a bare `Decimal`, because in this
+// arithmetic the conditions a result raised are part of the result.
+// `1 / 3` is not just `0.333333333`; it is `0.333333333` AND inexact
+// AND rounded, and a caller that cannot see the second half cannot
+// tell an exact answer from a rounded one.
+//
+// A trapped condition does not arrive here at all — it is the `Err`
+// arm — so `flags` on an `Ok` is always the set of conditions the
+// context chose to record rather than refuse.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.add(deccontext.extended(), decnum.one(), decnum.one())
+//         Ok(o)  => println("${dectext.to_sci_string(o.value)} ${o.flags.inexact}")   // 2 false
+//         Err(e) => println(e.message())
+// ```
+pub struct DecOutcome
+    // The number the operation produced.
+    value: Decimal
+    // The conditions it raised on the way.  All false for an exact
+    // result inside the context's range.
+    flags: DecFlags
+
+// An outcome with no condition raised.
+//
+// What an implementation returns from an exact operation, and what a
+// test compares against when it is asserting that nothing was
+// rounded.
+//
+// ```novo
+// use deccontext
+// use decnum
+//
+// fn main() [io]
+//     let o = deccontext.exact(decnum.one())
+//     println("${o.flags.rounded}")   // false
+// ```
+pub fn exact(value: Decimal) -> DecOutcome
+    todo("decimal-nv.deccontext.exact")
+
+// A flag set with nothing set.
+//
+// The starting value for both jobs: a context that traps nothing, and
+// the flags of an operation that raised no condition.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     println("${deccontext.any_flag(deccontext.no_flags())}")   // false
+// ```
+pub fn no_flags() -> DecFlags
+    todo("decimal-nv.deccontext.no_flags")
+
+// Whether any condition in this set is set.
+//
+// The one-line "did anything happen" a caller checks after a
+// calculation whose intermediate flags it merged.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     println("${deccontext.any_flag(deccontext.no_flags())}")   // false
+// ```
+pub fn any_flag(f: DecFlags) -> Bool
+    todo("decimal-nv.deccontext.any_flag")
+
+// The union of two flag sets.
+//
+// The specification's context accumulates flags across a whole
+// calculation.  Here the flags come out with each result, so a caller
+// that wants the accumulated set merges them: `merge_flags` is `or`,
+// name by name.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let merged = deccontext.merge_flags(deccontext.no_flags(), deccontext.no_flags())
+//     println("${merged.rounded}")   // false
+// ```
+pub fn merge_flags(left: DecFlags, right: DecFlags) -> DecFlags
+    todo("decimal-nv.deccontext.merge_flags")
+
+// The names of the conditions set in this flag set, in the
+// specification's spelling.
+//
+// `["inexact", "rounded"]` for the ordinary result of a division.
+// Written for a log line and for a test assertion, which are the two
+// places a caller wants the set as text.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     println("${deccontext.flag_names(deccontext.no_flags())}")   // []
+// ```
+pub fn flag_names(f: DecFlags) -> [Str]
+    todo("decimal-nv.deccontext.flag_names")
+
+// A flag set with one condition set, named by the specification's
+// spelling.
+//
+// `None` for a name that is not one of the eight.  This is how a
+// caller builds a trap set from configuration text without writing a
+// match over eight fields.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     match deccontext.flag_named(deccontext.no_flags(), "inexact")
+//         Some(f) => println("${f.inexact}")   // true
+//         None    => println("not a condition")
+// ```
+pub fn flag_named(f: DecFlags, name: Str) -> ?DecFlags
+    todo("decimal-nv.deccontext.flag_named")
+
+// The specification's BASIC default context.
+//
+// Nine digits of precision, round-half-up, and every condition trapped
+// except inexact, rounded and subnormal.  It is the context a
+// calculator uses: an overflow or a division by zero stops the
+// calculation, and a rounded result does not.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.basic()
+//     println("${ctx.precision} ${ctx.traps.division_by_zero}")   // 9 true
+// ```
+pub fn basic() -> DecContext
+    todo("decimal-nv.deccontext.basic")
+
+// The specification's EXTENDED default context.
+//
+// Nine digits of precision, round-half-even, and nothing trapped: every
+// condition sets its flag and the operation answers a value —
+// infinity, a NaN, or a rounded number.  This is the context a
+// program uses when it wants to inspect the flags rather than be
+// stopped.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.extended()
+//     println("${ctx.traps.overflow}")   // false
+// ```
+pub fn extended() -> DecContext
+    todo("decimal-nv.deccontext.extended")
+
+// A context for money: two decimal places, round-half-up, and inexact
+// trapped.
+//
+// It is here because the mistake it prevents is the one this package
+// exists for.  A currency amount is exact, so an operation that cannot
+// be represented exactly in the ledger's scale is a fault rather than
+// a value — and a caller that wants the value instead disarms the trap
+// with `trapping`.  `places` is how many digits after the point the
+// ledger keeps: 2 for most currencies, 0 for the yen, 3 for the dinar.
+//
+// The exponent range is the specification's `emax = 999999` and
+// `emin = -999999`, which no monetary amount comes near.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.money(2)
+//     println("${ctx.traps.inexact}")   // true
+// ```
+pub fn money(places: Int) -> DecContext
+    todo("decimal-nv.deccontext.money")
+
+// The same context with a different precision.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.with_precision(deccontext.extended(), 34)
+//     println("${ctx.precision}")   // 34
+// ```
+pub fn with_precision(ctx: DecContext, precision: Int) -> DecContext
+    todo("decimal-nv.deccontext.with_precision")
+
+// The same context with a different rounding mode.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.with_rounding(deccontext.extended(), DecRoundHalfUp)
+//     println(deccontext.rounding_name(ctx.rounding))   // round-half-up
+// ```
+pub fn with_rounding(ctx: DecContext, rounding: DecRounding) -> DecContext
+    todo("decimal-nv.deccontext.with_rounding")
+
+// The same context with a different exponent range.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.with_exponent_range(deccontext.extended(), -6143, 6144)
+//     println("${ctx.emax}")   // 6144
+// ```
+pub fn with_exponent_range(ctx: DecContext, emin: Int, emax: Int) -> DecContext
+    todo("decimal-nv.deccontext.with_exponent_range")
+
+// The same context with a different set of traps.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.trapping(deccontext.extended(), deccontext.no_flags())
+//     println("${ctx.traps.invalid_operation}")   // false
+// ```
+pub fn trapping(ctx: DecContext, traps: DecFlags) -> DecContext
+    todo("decimal-nv.deccontext.trapping")
+
+// The same context with clamping on or off.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     let ctx = deccontext.with_clamp(deccontext.extended(), true)
+//     println("${ctx.clamp}")   // true
+// ```
+pub fn with_clamp(ctx: DecContext, clamp: Bool) -> DecContext
+    todo("decimal-nv.deccontext.with_clamp")
+
+// Whether this context describes an arithmetic at all, and which field
+// is wrong if it does not.
+//
+// A precision below 1 and an `emin` above its `emax` both describe no
+// arithmetic, and both are configuration mistakes rather than
+// operand mistakes.  Finding them where the context is built, with the
+// field named, is worth more than finding them as a stream of
+// identical failures at every call site.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     match deccontext.check(deccontext.with_precision(deccontext.extended(), 0))
+//         Some(e) => println(e.message())
+//         None    => println("usable")
+// ```
+pub fn check(ctx: DecContext) -> ?DecFault
+    todo("decimal-nv.deccontext.check")
+
+// The rounding mode's name, in the specification's spelling:
+// `"round-half-even"`, `"round-05up"`.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     println(deccontext.rounding_name(DecRoundCeiling))   // round-ceiling
+// ```
+pub fn rounding_name(r: DecRounding) -> Str
+    todo("decimal-nv.deccontext.rounding_name")
+
+// The rounding mode a name denotes, or `None`.
+//
+// The inverse of `rounding_name`, for reading a mode out of
+// configuration.  A spelling the specification does not use answers
+// `None` rather than a default, because silently using half-even when
+// the operator asked for half-up is the failure this package exists to
+// prevent.
+//
+// ```novo
+// use deccontext
+//
+// fn main() [io]
+//     match deccontext.rounding_named("round-half-up")
+//         Some(r) => println(deccontext.rounding_name(r))
+//         None    => println("no such mode")
+// ```
+pub fn rounding_named(name: Str) -> ?DecRounding
+    todo("decimal-nv.deccontext.rounding_named")

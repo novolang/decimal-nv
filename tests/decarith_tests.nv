@@ -1,0 +1,259 @@
+// decarith_tests.nv — the arithmetic, and the two facts a binary float
+// gets wrong.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.decarith.<fn>`.
+//
+// The reference values are the General Decimal Arithmetic
+// Specification's worked examples, section by section, plus the
+// three that motivate the package: `0.1 + 0.2` is `0.3`, `1.10 *
+// 1.10` is `1.2100` with the scale intact, and `2.34567` quantized to
+// two places under round-half-up is `2.35`.
+
+use std.test
+use decarith
+use deccontext
+use dectext
+use decnum
+
+fn parsed(text: Str) -> Decimal
+    match dectext.parse(text)
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+@test
+fn test_the_sum_a_binary_float_cannot_represent() [io]
+    // In every binary floating-point language `0.1 + 0.2 == 0.3` is
+    // false.  Here it is the ordinary case and it raises no flag.
+    test.case("0.1 + 0.2 is exactly 0.3")
+    match decarith.add(deccontext.extended(), parsed("0.1"), parsed("0.2"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "0.3")
+            test.assert(not o.flags.inexact)
+
+    test.case("and a subtraction that a float turns into 5.551115123125783E-17")
+    match decarith.subtract(deccontext.extended(), parsed("0.3"), parsed("0.1"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0.2")
+
+@test
+fn test_multiplication_adds_the_exponents_and_keeps_the_scale() [io]
+    test.case("1.10 * 1.10 is 1.2100 — four places, not two")
+    match decarith.multiply(deccontext.extended(), parsed("1.10"), parsed("1.10"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "1.2100")
+            test.assert(not o.flags.inexact)
+
+@test
+fn test_division_says_whether_it_was_exact() [io]
+    test.case("1 / 8 is exact and flags nothing")
+    match decarith.divide(deccontext.extended(), decnum.one(), parsed("8"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "0.125")
+            test.assert(not o.flags.inexact)
+
+    test.case("1 / 3 is not, and the flags are how a caller finds out")
+    match decarith.divide(deccontext.extended(), decnum.one(), parsed("3"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "0.333333333")
+            test.assert(o.flags.inexact)
+            test.assert(o.flags.rounded)
+
+@test
+fn test_division_by_zero_is_a_condition_and_the_context_decides() [io]
+    // The same event, twice, with two different answers — which is
+    // the whole design of the context.
+    test.case("untrapped: a signed infinity and a flag")
+    match decarith.divide(deccontext.extended(), decnum.one(), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert(decnum.is_infinite(o.value))
+            test.assert(o.flags.division_by_zero)
+
+    test.case("trapped, as the basic context traps it: the Err arm")
+    match decarith.divide(deccontext.basic(), decnum.one(), decnum.zero())
+        Ok(_)  => test.fail("the basic context traps division by zero")
+        Err(_) => test.assert(true)
+
+    test.case("0 / 0 is invalid rather than a division by zero")
+    match decarith.divide(deccontext.extended(), decnum.zero(), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert(decnum.is_nan(o.value))
+            test.assert(o.flags.invalid_operation)
+
+@test
+fn test_integer_division_and_its_two_remainders() [io]
+    test.case("7 divided into 2 is 3 remainder 1")
+    match decarith.divide_integer(deccontext.extended(), parsed("7"), parsed("2"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "3")
+    match decarith.remainder(deccontext.extended(), parsed("7"), parsed("2"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1")
+
+    test.case("remainder_near rounds the quotient to nearest, so 11 rem 3 is -1")
+    match decarith.remainder_near(deccontext.extended(), parsed("11"), parsed("3"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "-1")
+
+@test
+fn test_fused_multiply_add_rounds_once_where_two_calls_round_twice() [io]
+    // The reason the operation exists.  With three digits of
+    // precision, the exact product 1.23456 is rounded to 1.23 by a
+    // separate multiply and then added; the fused form adds first.
+    let narrow = deccontext.with_precision(deccontext.extended(), 3)
+
+    test.case("the fused form is one rounding, so the answer differs")
+    match decarith.fused_multiply_add(narrow, parsed("1.234"), parsed("1.0"), parsed("0.006"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1.24")
+
+    test.case("and one plus one plus one is three either way")
+    match decarith.fused_multiply_add(deccontext.extended(), decnum.one(), decnum.one(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "2")
+
+@test
+fn test_the_sign_operations_come_in_a_rounding_and_a_copying_pair() [io]
+    // `abs` and `minus` are arithmetic: they round to the context and
+    // can raise conditions.  `copy_abs` and `copy_negate` move the
+    // sign and do nothing else.
+    test.case("abs and minus are arithmetic")
+    match decarith.abs(deccontext.extended(), parsed("-1.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1.5")
+    match decarith.minus(deccontext.extended(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "-1")
+
+    test.case("unary minus is 0 - d, so it turns -0 into 0")
+    match decarith.minus(deccontext.extended(), parsed("-0"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(not decnum.is_signed(o.value))
+
+    test.case("copy_negate and copy_abs round nothing and raise nothing")
+    test.assert_eq_str(dectext.to_sci_string(decarith.copy_negate(decnum.one())), "-1")
+    test.assert_eq_str(dectext.to_sci_string(decarith.copy_abs(parsed("-1.5"))), "1.5")
+
+    test.case("copy_negate of -0 is 0, because it is a sign flip and nothing else")
+    test.assert(not decnum.is_signed(decarith.copy_negate(parsed("-0"))))
+
+@test
+fn test_unary_plus_is_the_operation_that_brings_a_value_into_a_context() [io]
+    // It is not a no-operation, and the flags are why it is useful.
+    test.case("a thirteen-digit value under a nine-digit context is rounded")
+    match decarith.plus(deccontext.extended(), parsed("1.234567890123"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert(decnum.digit_count(o.value) == 9)
+            test.assert(o.flags.inexact)
+
+@test
+fn test_power_and_square_root() [io]
+    test.case("1.1 squared is 1.21")
+    match decarith.power_int(deccontext.extended(), parsed("1.1"), 2)
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1.21")
+
+    test.case("0 to the power 0 has no answer")
+    match decarith.power_int(deccontext.extended(), decnum.zero(), 0)
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.invalid_operation)
+
+    test.case("the square root of 9 is exact")
+    match decarith.sqrt(deccontext.extended(), parsed("9"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "3")
+            test.assert(not o.flags.inexact)
+
+    test.case("the square root of 2 is not, and the flag says so")
+    match decarith.sqrt(deccontext.extended(), parsed("2"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.inexact)
+
+    test.case("the square root of a negative number has no answer")
+    match decarith.sqrt(deccontext.extended(), parsed("-1"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.invalid_operation)
+
+@test
+fn test_quantize_is_how_a_total_becomes_an_amount() [io]
+    // THE money operation.  The pattern's value is ignored; only its
+    // exponent is read.
+    test.case("2.34567 to two places, round-half-up, is 2.35")
+    match decarith.quantize(deccontext.money(2), parsed("2.34567"), parsed("0.01"))
+        Ok(_)  => test.fail("money(2) traps inexact, and this is inexact")
+        Err(_) => test.assert(true)
+
+    test.case("under a context that only flags, the same call gives the value")
+    match decarith.quantize(deccontext.extended(), parsed("2.34567"), parsed("0.01"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "2.35")
+            test.assert(o.flags.inexact)
+
+    test.case("rescale writes the same target as a number")
+    match decarith.rescale(deccontext.extended(), parsed("2.34567"), -2)
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "2.35")
+
+    test.case("a quantize that would need more digits than the context keeps is refused")
+    let narrow = deccontext.with_precision(deccontext.extended(), 3)
+    match decarith.quantize(narrow, parsed("123456"), decnum.one())
+        Ok(_)  => test.fail("123456 needs six digits and the context keeps three")
+        Err(_) => test.assert(true)
+
+@test
+fn test_the_two_round_to_integral_forms_differ_only_in_the_flag() [io]
+    // Rounding a value to a whole number is an intended operation
+    // rather than a loss, so one form does not flag it and the other
+    // does.  A caller under a context that traps inexact picks
+    // deliberately between them.
+    test.case("round_to_integral_value: 2.5 to 2 under half-even, no flag")
+    match decarith.round_to_integral_value(deccontext.extended(), parsed("2.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "2")
+            test.assert(not o.flags.inexact)
+
+    test.case("round_to_integral_exact: the same answer, and inexact is raised")
+    match decarith.round_to_integral_exact(deccontext.extended(), parsed("2.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "2")
+            test.assert(o.flags.inexact)
+
+    test.case("and an already-integral value raises nothing in either form")
+    match decarith.round_to_integral_exact(deccontext.extended(), parsed("2"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(not o.flags.inexact)
+
+@test
+fn test_reduce_is_the_one_operation_that_throws_the_scale_away() [io]
+    test.case("1.200 becomes 1.2")
+    match decarith.reduce(deccontext.extended(), parsed("1.200"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1.2")
+
+    test.case("and a zero of any exponent becomes 0")
+    match decarith.reduce(deccontext.extended(), parsed("0.000"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0")
+
+@test
+fn test_next_plus_and_next_minus_are_one_unit_in_the_last_place() [io]
+    // They are how a test states the accuracy claim a correctly
+    // rounded operation makes.
+    test.case("the neighbours of 1 at nine digits of precision")
+    match decarith.next_plus(deccontext.extended(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1.00000001")
+    match decarith.next_minus(deccontext.extended(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0.999999999")

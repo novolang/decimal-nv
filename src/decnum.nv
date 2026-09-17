@@ -1,0 +1,381 @@
+// decnum.nv — the number itself, and why its coefficient is a list of
+// digits.
+//
+// WHAT A DECIMAL NUMBER IS.  The General Decimal Arithmetic
+// Specification defines a finite number as three things: a sign, an
+// integer COEFFICIENT of one or more decimal digits, and an integer
+// EXPONENT.  Its value is `(-1)^sign * coefficient * 10^exponent`.
+// Two numbers with the same value can have different representations —
+// `1.20` is coefficient 120 exponent -2, and `1.2` is coefficient 12
+// exponent -1 — and the specification keeps them apart on purpose.
+// The difference is not decoration: on a price it is the number of
+// cents the ledger tracks, and on a measurement it is how many digits
+// were actually measured.  `decarith.reduce` is the one operation that
+// throws it away.
+//
+// Beside the finite numbers there are the two infinities and the two
+// NaNs — quiet and signalling — which is what `DecSpecial` carries.
+//
+// WHY THE COEFFICIENT IS A DIGIT LIST AND NOT std.bigint.  The
+// standard library has an arbitrary-precision integer, and a decimal
+// coefficient is exactly that, so the question has to be answered
+// rather than assumed.  It is not used here, for three reasons that
+// are facts about `std.bigint` today rather than opinions.
+//
+//   1. `std.bigint` has `add`, `sub`, `neg`, `cmp`, `eq` and `sign`.
+//      It has no multiply, no divide and no remainder.  Every
+//      operation in this package needs at least one of the three, so
+//      the coefficient would have to grow its own multiplication on
+//      top of the dependency anyway.
+//   2. `std.bigint` is REFUSED at `@tier(embedded)` and at
+//      `@tier(wasm)`, and it runs on the LLVM backend only.  This is a
+//      `core` package, and a `core` package whose every constructor is
+//      refused in the interpreter and in the browser is a `core`
+//      package in name only.
+//   3. A decimal coefficient is read one DECIMAL digit at a time —
+//      that is what rounding to a precision, quantizing to an
+//      exponent and printing a scientific string all do — and
+//      `std.bigint` stores binary limbs, so each of those would be a
+//      base conversion.
+//
+// So the coefficient is `[Int]`, most significant digit first, each
+// element 0 through 9, and `digit_count` is `list.len`.  The
+// representation is deliberately simple rather than dense, because an
+// interface is reviewed before it is optimised and a packed
+// representation is a change behind these signatures and not to them:
+// nothing in this module hands the buffer out except `coefficient`,
+// and nothing takes one except `finite`.  The day `std.bigint` has
+// multiplication and builds at every tier, it can sit underneath
+// without a signature moving.
+
+// What kind of number this is.
+//
+// The four the specification names beside the finite numbers.  A
+// caller almost never matches on this directly: `is_finite`, `is_nan`
+// and `is_infinite` are the predicates, and `class_name` is the
+// full classification.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_finite(decnum.zero())}")   // true
+// ```
+pub enum DecSpecial
+    // An ordinary number: sign, coefficient, exponent.
+    DecFinite
+    // A signed infinity.  Produced by an untrapped division by zero
+    // and by an untrapped overflow under some rounding modes.
+    DecInfinite
+    // A quiet NaN: it propagates through every operation without
+    // raising a condition.  The untrapped answer to an invalid
+    // operation.
+    DecQuietNan
+    // A signalling NaN: any operation on it raises invalid-operation.
+    // It exists so that an uninitialised value can be made to fault
+    // the first time it is used rather than propagate silently.
+    DecSignalingNan
+
+// A number in the specification's decimal format.
+//
+// ```novo
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.20")
+//         Ok(d)  => println("${decnum.digit_count(d)} ${decnum.exponent_of(d)}")   // 3 -2
+//         Err(e) => println(e.message())
+// ```
+pub struct Decimal
+    // `1` for a negative number and `0` for a positive one, as the
+    // specification writes it.  A zero has a sign too: `-0` and `0`
+    // are different representations with the same value, and
+    // `deccompare.compare` says they are equal while
+    // `deccompare.compare_total` puts `-0` first.
+    sign: Int
+    // The coefficient, most significant digit first, each element 0
+    // through 9, never empty.  A zero coefficient is `[0]`.  Empty
+    // for an infinity; the NaN payload for a NaN.
+    digits: [Int]
+    // The power of ten the coefficient is multiplied by.  `-2` on a
+    // number written with two decimal places.  Meaningless, and 0, for
+    // an infinity or a NaN.
+    exponent: Int
+    // Whether this is a finite number, an infinity or a NaN.
+    special: DecSpecial
+
+// A finite number from a sign, a coefficient and an exponent.
+//
+// `sign` is 0 or 1; anything else is `DecBadSyntax`.  `digits` must be
+// non-empty and every element 0 through 9; a digit outside that range
+// is `DecBadSyntax` naming the element.  No rounding happens here and
+// no context is consulted: this is the exact three-part value, and
+// `decarith.plus` is the operation that brings one inside a context.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     match decnum.finite(0, [1, 2, 0], -2)
+//         Ok(d)  => println("${decnum.exponent_of(d)}")   // -2
+//         Err(e) => println(e.message())
+// ```
+pub fn finite(sign: Int, digits: [Int], exponent: Int) -> Result<Decimal, DecFault>
+    todo("decimal-nv.decnum.finite")
+
+// The number zero, with a positive sign and an exponent of 0.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_zero(decnum.zero())}")   // true
+// ```
+pub fn zero() -> Decimal
+    todo("decimal-nv.decnum.zero")
+
+// The number one.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.digit_count(decnum.one())}")   // 1
+// ```
+pub fn one() -> Decimal
+    todo("decimal-nv.decnum.one")
+
+// An infinity with this sign: 0 for `Infinity`, 1 for `-Infinity`.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_infinite(decnum.infinity(1))}")   // true
+// ```
+pub fn infinity(sign: Int) -> Decimal
+    todo("decimal-nv.decnum.infinity")
+
+// A quiet NaN with an empty payload.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_nan(decnum.quiet_nan())}")   // true
+// ```
+pub fn quiet_nan() -> Decimal
+    todo("decimal-nv.decnum.quiet_nan")
+
+// A signalling NaN with an empty payload.
+//
+// Every operation on one raises invalid-operation, so this is what a
+// caller puts in a slot that must not be read before it is filled.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_signaling_nan(decnum.signaling_nan())}")   // true
+// ```
+pub fn signaling_nan() -> Decimal
+    todo("decimal-nv.decnum.signaling_nan")
+
+// Whether this is an ordinary number: not an infinity and not a NaN.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_finite(decnum.infinity(0))}")   // false
+// ```
+pub fn is_finite(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_finite")
+
+// Whether this is an infinity, of either sign.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_infinite(decnum.infinity(0))}")   // true
+// ```
+pub fn is_infinite(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_infinite")
+
+// Whether this is a NaN, quiet or signalling.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_nan(decnum.signaling_nan())}")   // true
+// ```
+pub fn is_nan(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_nan")
+
+// Whether this is a signalling NaN specifically.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_signaling_nan(decnum.quiet_nan())}")   // false
+// ```
+pub fn is_signaling_nan(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_signaling_nan")
+
+// Whether this is a zero of either sign.
+//
+// True for `0`, for `-0` and for `0.000`: the value is what is
+// tested, not the representation.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_zero(decnum.zero())}")   // true
+// ```
+pub fn is_zero(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_zero")
+
+// Whether the sign is negative, which `-0` and `-NaN` both are.
+//
+// The specification's `is-signed`: it asks about the SIGN and not
+// about the value, so `is_signed` of `-0` is true while `is_zero` of
+// it is also true.  A caller that means "less than zero" wants
+// `deccompare.compare` against `decnum.zero()`.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.is_signed(decnum.infinity(1))}")   // true
+// ```
+pub fn is_signed(d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_signed")
+
+// Whether this number's exponent and digit count fit inside this
+// context.
+//
+// The specification's `is-canonical` neighbours: a number is NORMAL
+// when it is finite, non-zero, and its adjusted exponent is at least
+// the context's `emin`.
+//
+// ```novo
+// use decnum
+// use deccontext
+//
+// fn main() [io]
+//     println("${decnum.is_normal(deccontext.extended(), decnum.one())}")   // true
+// ```
+pub fn is_normal(ctx: DecContext, d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_normal")
+
+// Whether this number is subnormal in this context: finite, non-zero,
+// and with an adjusted exponent below the context's `emin`.
+//
+// ```novo
+// use decnum
+// use deccontext
+//
+// fn main() [io]
+//     println("${decnum.is_subnormal(deccontext.extended(), decnum.one())}")   // false
+// ```
+pub fn is_subnormal(ctx: DecContext, d: Decimal) -> Bool
+    todo("decimal-nv.decnum.is_subnormal")
+
+// The sign, as 0 or 1.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.sign_of(decnum.zero())}")   // 0
+// ```
+pub fn sign_of(d: Decimal) -> Int
+    todo("decimal-nv.decnum.sign_of")
+
+// The coefficient, most significant digit first.
+//
+// Empty for an infinity.  The NaN payload for a NaN, which is
+// diagnostic information the specification lets an implementation
+// carry through an operation.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.coefficient(decnum.one())}")   // [1]
+// ```
+pub fn coefficient(d: Decimal) -> [Int]
+    todo("decimal-nv.decnum.coefficient")
+
+// The exponent: the power of ten the coefficient is multiplied by.
+//
+// `-2` for a number written to two decimal places.  This is the value
+// `decarith.quantize` sets and `deccompare.same_quantum` compares.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.exponent_of(decnum.one())}")   // 0
+// ```
+pub fn exponent_of(d: Decimal) -> Int
+    todo("decimal-nv.decnum.exponent_of")
+
+// How many digits the coefficient has.
+//
+// 3 for `1.20`, because the trailing zero is a digit the
+// representation keeps.  1 for a zero.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     println("${decnum.digit_count(decnum.zero())}")   // 1
+// ```
+pub fn digit_count(d: Decimal) -> Int
+    todo("decimal-nv.decnum.digit_count")
+
+// The ADJUSTED exponent: `exponent + digit_count - 1`.
+//
+// It is the exponent the number would have if it were written with one
+// digit before the decimal point, so it is the quantity the exponent
+// limits are expressed in.  A result overflows when its adjusted
+// exponent is above `emax` and is subnormal when it is below `emin` —
+// neither limit is about the plain exponent, and confusing the two is
+// the usual reason an implementation's overflow boundary is off by the
+// precision.
+//
+// ```novo
+// use decnum
+//
+// fn main() [io]
+//     match decnum.finite(0, [1, 2, 0], -2)
+//         Ok(d)  => println("${decnum.adjusted_exponent(d)}")   // 0
+//         Err(e) => println(e.message())
+// ```
+pub fn adjusted_exponent(d: Decimal) -> Int
+    todo("decimal-nv.decnum.adjusted_exponent")
+
+// The specification's `number-class`, as its own string.
+//
+// One of `"sNaN"`, `"NaN"`, `"-Infinity"`, `"-Normal"`,
+// `"-Subnormal"`, `"-Zero"`, `"+Zero"`, `"+Subnormal"`, `"+Normal"`,
+// `"+Infinity"`.  It is a string rather than an enum because the
+// specification defines the operation as answering one of those ten
+// names, and an enum here would be ten more globally unique variant
+// names for a value whose only use is to be printed or compared.
+//
+// ```novo
+// use decnum
+// use deccontext
+//
+// fn main() [io]
+//     println(decnum.class_name(deccontext.extended(), decnum.zero()))   // +Zero
+// ```
+pub fn class_name(ctx: DecContext, d: Decimal) -> Str
+    todo("decimal-nv.decnum.class_name")

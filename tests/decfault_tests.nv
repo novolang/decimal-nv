@@ -1,0 +1,48 @@
+// decfault_tests.nv — a fault says what fired and prints both sides.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.DecFault.message`.  The suite asserts the one rule the
+// `Error` implementation has to follow: the message names the
+// specification's own word for the condition, and carries the numbers
+// that made it fire, so a reader does not have to go back to the
+// source to find out which context was in force.
+
+use std.test
+
+@test
+fn test_a_fault_names_the_condition_the_specification_names() [io]
+    test.case("overflow, with both the adjusted exponent and the limit")
+    let over = DecOverflow(1000000, 999999)
+    test.assert(str.contains(over.message(), "overflow"))
+    test.assert(str.contains(over.message(), "999999"))
+
+    test.case("a syntax fault carries the text that was rejected")
+    let bad = DecBadSyntax("twelve")
+    test.assert(str.contains(bad.message(), "twelve"))
+
+    test.case("a division by zero says what was divided")
+    test.assert(str.contains(DecDivisionByZero("1 / 0").message(), "1 / 0"))
+
+    test.case("an invalid operation says which operation")
+    test.assert(str.contains(DecInvalidOperation("sqrt(-1)").message(), "sqrt(-1)"))
+
+@test
+fn test_the_faults_that_are_about_the_caller_not_the_numbers() [io]
+    test.case("a quantize that needs more digits says how many, against how many are kept")
+    let q = DecQuantizeImpossible(6, 3)
+    test.assert(str.contains(q.message(), "6"))
+    test.assert(str.contains(q.message(), "3"))
+
+    test.case("an unusable context names the field, so the fix is where the context is built")
+    test.assert(str.contains(DecContextInvalid("precision").message(), "precision"))
+
+    test.case("a conversion that cannot be made says what could not cross")
+    test.assert(str.contains(DecNotConvertible("42.5 has a fractional part").message(), "42.5"))
+
+@test
+fn test_the_remaining_conditions_all_carry_their_numbers() [io]
+    test.case("underflow, inexact, rounded and clamped")
+    test.assert(str.contains(DecUnderflow(-1000000, -999999).message(), "999999"))
+    test.assert(str.contains(DecInexact("1 / 3").message(), "1 / 3"))
+    test.assert(str.contains(DecRounded(4).message(), "4"))
+    test.assert(str.contains(DecClamped(10, 6).message(), "6"))

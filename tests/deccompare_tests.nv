@@ -1,0 +1,145 @@
+// deccompare_tests.nv — two orders, because the numerical one is not
+// an order.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.deccompare.<fn>`.
+//
+// The reference values are the General Decimal Arithmetic
+// Specification's "compare", "compare-total" and "same-quantum"
+// sections.
+
+use std.test
+use deccompare
+use deccontext
+use dectext
+use decnum
+use decarith
+
+fn parsed(text: Str) -> Decimal
+    match dectext.parse(text)
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+@test
+fn test_compare_answers_a_number_because_it_can_answer_a_nan() [io]
+    test.case("1 against 0 is 1; 0 against 1 is -1; equal is 0")
+    match deccompare.compare(deccontext.extended(), decnum.one(), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1")
+    match deccompare.compare(deccontext.extended(), decnum.zero(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "-1")
+
+    test.case("the VALUES are compared, so 1.0 and 1.00 are equal")
+    match deccompare.compare(deccontext.extended(), parsed("1.0"), parsed("1.00"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0")
+
+    test.case("and -0 equals 0")
+    match deccompare.compare(deccontext.extended(), parsed("-0"), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0")
+
+    test.case("a NaN operand makes the ANSWER a NaN — not an error, an answer")
+    match deccompare.compare(deccontext.extended(), decnum.quiet_nan(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(decnum.is_nan(o.value))
+
+@test
+fn test_compare_signal_is_the_form_that_refuses_a_nan() [io]
+    // Where a NaN reaching the comparison means a bug upstream, this
+    // is the call that stops the calculation under a trapping context.
+    test.case("a quiet NaN raises invalid-operation here")
+    match deccompare.compare_signal(deccontext.extended(), decnum.quiet_nan(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.invalid_operation)
+
+    test.case("and under the basic context, which traps it, the call fails")
+    match deccompare.compare_signal(deccontext.basic(), decnum.quiet_nan(), decnum.one())
+        Ok(_)  => test.fail("basic traps invalid-operation")
+        Err(_) => test.assert(true)
+
+@test
+fn test_compare_total_is_defined_on_every_pair_and_never_fails() [io]
+    // The order to sort with: total, context-free, and sensitive to
+    // the representation rather than only the value.
+    test.case("the NaNs sort outside everything finite")
+    test.assert(deccompare.compare_total(decnum.zero(), decnum.quiet_nan()) == -1)
+    test.assert(deccompare.compare_total(decnum.quiet_nan(), decnum.zero()) == 1)
+
+    test.case("a signalling NaN sorts outside a quiet one")
+    test.assert(deccompare.compare_total(decnum.quiet_nan(), decnum.signaling_nan()) == -1)
+
+    test.case("-0 sorts before +0, where compare says they are equal")
+    test.assert(deccompare.compare_total(parsed("-0"), decnum.zero()) == -1)
+
+    test.case("1.0 sorts before 1.00, where compare says they are equal")
+    test.assert(deccompare.compare_total(parsed("1.0"), parsed("1.00")) == -1)
+
+    test.case("the same representation compares 0")
+    test.assert(deccompare.compare_total(parsed("1.00"), parsed("1.00")) == 0)
+
+    test.case("an infinity sorts outside every finite number")
+    test.assert(deccompare.compare_total(parsed("1E+999"), decnum.infinity(0)) == -1)
+
+@test
+fn test_compare_total_magnitude_ignores_the_sign() [io]
+    test.case("-1 and 1 have the same magnitude and the same representation")
+    test.assert(deccompare.compare_total_magnitude(decarith.copy_negate(decnum.one()), decnum.one()) == 0)
+
+    test.case("and -2 is larger in magnitude than 1")
+    test.assert(deccompare.compare_total_magnitude(parsed("-2"), decnum.one()) == 1)
+
+@test
+fn test_same_quantum_is_what_a_ledger_asserts_after_a_quantize() [io]
+    test.case("two two-place amounts share a quantum")
+    test.assert(deccompare.same_quantum(parsed("1.23"), parsed("9.99")))
+
+    test.case("two and three places do not")
+    test.assert(not deccompare.same_quantum(parsed("1.23"), parsed("9.999")))
+
+    test.case("two NaNs do, and two infinities do")
+    test.assert(deccompare.same_quantum(decnum.quiet_nan(), decnum.signaling_nan()))
+    test.assert(deccompare.same_quantum(decnum.infinity(0), decnum.infinity(1)))
+
+    test.case("a NaN and a finite number do not")
+    test.assert(not deccompare.same_quantum(decnum.quiet_nan(), decnum.one()))
+
+@test
+fn test_min_and_max_return_the_other_operand_when_one_is_a_nan() [io]
+    // What makes a reduction over a column with a missing value give
+    // an answer instead of a NaN.
+    test.case("the ordinary case")
+    match deccompare.min(deccontext.extended(), decnum.one(), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "0")
+    match deccompare.max(deccontext.extended(), decnum.one(), decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1")
+
+    test.case("a NaN on one side gives the other side")
+    match deccompare.min(deccontext.extended(), decnum.quiet_nan(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1")
+    match deccompare.max(deccontext.extended(), decnum.quiet_nan(), decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "1")
+
+    test.case("two NaNs give a NaN")
+    match deccompare.min(deccontext.extended(), decnum.quiet_nan(), decnum.quiet_nan())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(decnum.is_nan(o.value))
+
+@test
+fn test_the_magnitude_forms_choose_on_the_absolute_value() [io]
+    let minus_one = decarith.copy_negate(decnum.one())
+
+    test.case("min_magnitude of -1 and 1: equal magnitudes, so the signed one wins")
+    match deccompare.min_magnitude(deccontext.extended(), minus_one, decnum.one())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "-1")
+
+    test.case("max_magnitude of -1 and 0: -1 has the larger magnitude")
+    match deccompare.max_magnitude(deccontext.extended(), minus_one, decnum.zero())
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "-1")

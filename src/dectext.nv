@@ -1,0 +1,148 @@
+// dectext.nv — reading a number from text and writing it back, with
+// nothing lost either way.
+//
+// THE ROUND TRIP IS THE POINT.  A decimal number exists so that the
+// thing written on the invoice and the thing in memory are the same
+// thing.  So `parse` reads every digit the text has and `to_sci_string`
+// writes every digit the number has, and `to_sci_string(parse(s))` is
+// `s` for every numeric string in the specification's canonical form.
+// No rounding happens in either direction and no context is consulted
+// by either, which is why neither takes one.
+//
+// `parse_in` is the context-taking form for the case where the text is
+// longer than the working precision — reading a 40-digit constant into
+// a 16-digit context — and it is a separate function rather than an
+// argument because the exact parse is the one a caller wants almost
+// every time and a default argument that silently rounds an invoice
+// total is exactly the failure this package exists to prevent.
+//
+// WHAT A NUMERIC STRING IS.  The grammar is the specification's
+// "to-number": an optional sign, then either a digit sequence with at
+// most one decimal point and an optional `E` exponent, or one of
+// `Infinity`, `Inf`, `NaN` and `sNaN` in any mixture of cases, with an
+// optional digit payload after a NaN.  The exponent is read as
+// written: `1.23E+5` is coefficient 123 exponent 3, not coefficient
+// 123000 exponent 0.
+//
+// THREE STRING FORMS, AND WHEN TO USE WHICH.  `to_sci_string` is the
+// specification's canonical form and the one to store.  `to_eng_string`
+// puts the exponent at a multiple of three, which is what an engineer
+// reads.  `to_plain_string` never writes an exponent at all, which is
+// what a ledger prints and what a caller passes to a payment API that
+// would reject `1E+2`.
+
+// The number this text denotes, exactly.
+//
+// Every digit written is a digit of the coefficient, so `"1.20"` has
+// three of them and `"1.2"` has two.  No context, so nothing is
+// rounded and nothing can overflow: a thousand-digit string gives a
+// thousand-digit number.  `DecBadSyntax` carries the text when it is
+// not a numeric string.
+//
+// ```novo
+// use dectext
+// use decnum
+//
+// fn main() [io]
+//     match dectext.parse("1.20")
+//         Ok(d)  => println("${decnum.digit_count(d)}")   // 3
+//         Err(e) => println(e.message())
+// ```
+pub fn parse(text: Str) -> Result<Decimal, DecFault>
+    todo("decimal-nv.dectext.parse")
+
+// The number this text denotes, brought inside a context.
+//
+// The specification's `to-number`: the text is read exactly and then
+// rounded to the context's precision, so the outcome's flags say
+// `inexact` and `rounded` when the text had more digits than the
+// context keeps, and `overflow` when its adjusted exponent is above
+// `emax`.  A caller reading constants out of a configuration file
+// wants this one; a caller reading an invoice wants `parse`.
+//
+// ```novo
+// use dectext
+// use deccontext
+// use decnum
+//
+// fn main() [io]
+//     match dectext.parse_in(deccontext.extended(), "1.234567890123")
+//         Ok(o)  => println("${decnum.digit_count(o.value)} ${o.flags.inexact}")   // 9 true
+//         Err(e) => println(e.message())
+// ```
+pub fn parse_in(ctx: DecContext, text: Str) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.dectext.parse_in")
+
+// The specification's to-scientific-string: the canonical text of this
+// number.
+//
+// Exact and total — it never rounds, never fails, and never consults a
+// context.  An exponent is written only when the specification's rule
+// calls for one: when the exponent is positive, or when the adjusted
+// exponent is less than -6.  So `1.20` prints as `1.20`, `0.000001`
+// prints as `0.000001`, and `0.0000001` prints as `1E-7`.
+//
+// This is the form to store and the form to compare in a test.
+//
+// ```novo
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.20")
+//         Ok(d)  => println(dectext.to_sci_string(d))   // 1.20
+//         Err(e) => println(e.message())
+// ```
+pub fn to_sci_string(d: Decimal) -> Str
+    todo("decimal-nv.dectext.to_sci_string")
+
+// The specification's to-engineering-string: the same number with the
+// exponent a multiple of three.
+//
+// So `1E+3` prints as `1E+3` from `to_sci_string` and as `1000` here,
+// and `1.23E+8` prints as `123E+6`.  Exact, total, and no context.
+//
+// ```novo
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.23E+8")
+//         Ok(d)  => println(dectext.to_eng_string(d))   // 123E+6
+//         Err(e) => println(e.message())
+// ```
+pub fn to_eng_string(d: Decimal) -> Str
+    todo("decimal-nv.dectext.to_eng_string")
+
+// The number with no exponent, ever.
+//
+// `1E-7` prints as `0.0000001` and `1E+3` as `1000`.  Exact and
+// total, and for a number with a large exponent it is a long string: a
+// coefficient of 1 at exponent 100 is 101 characters.  It is what a
+// ledger line and a payment API want, and it is not the canonical
+// form — `to_sci_string` is.
+//
+// ```novo
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1E-7")
+//         Ok(d)  => println(dectext.to_plain_string(d))   // 0.0000001
+//         Err(e) => println(e.message())
+// ```
+pub fn to_plain_string(d: Decimal) -> Str
+    todo("decimal-nv.dectext.to_plain_string")
+
+// Whether this text is a numeric string the specification's grammar
+// accepts.
+//
+// `parse` answers the same question with the number attached; this is
+// for a validator that only has to say yes or no, such as a form
+// field, and it allocates nothing.
+//
+// ```novo
+// use dectext
+//
+// fn main() [io]
+//     println("${dectext.is_numeric_string("-1.2E+3")}")   // true
+// ```
+pub fn is_numeric_string(text: Str) -> Bool
+    todo("decimal-nv.dectext.is_numeric_string")

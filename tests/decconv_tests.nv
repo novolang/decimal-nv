@@ -1,0 +1,128 @@
+// decconv_tests.nv — the borders, and the different loss at each.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.decconv.<fn>`.
+//
+// The reference value in the fourth case is the exact decimal
+// expansion of the IEEE 754 binary64 number nearest to 0.1, which is
+// 0.1000000000000000055511151231257827021181583404541015625 — 55
+// significant digits.  It is the number every "floating point is
+// broken" question on the internet is about.
+
+use std.test
+use decconv
+use deccontext
+use dectext
+use decnum
+
+fn parsed(text: Str) -> Decimal
+    match dectext.parse(text)
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+@test
+fn test_an_int_crosses_exactly_and_always() [io]
+    test.case("every Int is a decimal with an exponent of 0")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_int(-42)), "-42")
+    test.assert(decnum.exponent_of(decconv.from_int(1000)) == 0)
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_int(0)), "0")
+
+@test
+fn test_to_int_exact_refuses_rather_than_rounding() [io]
+    test.case("a whole number converts")
+    match decconv.to_int_exact(parsed("42"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 42)
+
+    test.case("a trailing zero after the point is still a whole number")
+    match decconv.to_int_exact(parsed("42.00"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 42)
+
+    test.case("a fractional part is refused — this is the conversion that does not round")
+    match decconv.to_int_exact(parsed("42.5"))
+        Ok(_)  => test.fail("42.5 is not an integer")
+        Err(_) => test.assert(true)
+
+    test.case("an infinity and a NaN are refused")
+    match decconv.to_int_exact(decnum.infinity(0))
+        Ok(_)  => test.fail("an infinity is not an integer")
+        Err(_) => test.assert(true)
+    match decconv.to_int_exact(decnum.quiet_nan())
+        Ok(_)  => test.fail("a NaN is not an integer")
+        Err(_) => test.assert(true)
+
+    test.case("and so is a value outside the 64-bit range")
+    match decconv.to_int_exact(parsed("1E+30"))
+        Ok(_)  => test.fail("1E+30 does not fit in an Int")
+        Err(_) => test.assert(true)
+
+@test
+fn test_to_int_rounded_uses_the_contexts_mode_to_settle_a_tie() [io]
+    test.case("42.5 under round-half-even is 42")
+    match decconv.to_int_rounded(deccontext.extended(), parsed("42.5"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 42)
+
+    test.case("43.5 under round-half-even is 44 — the tie goes to the even digit")
+    match decconv.to_int_rounded(deccontext.extended(), parsed("43.5"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 44)
+
+    test.case("42.5 under round-half-up is 43")
+    match decconv.to_int_rounded(deccontext.basic(), parsed("42.5"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 43)
+
+    test.case("a rounding mode does not make an infinity representable")
+    match decconv.to_int_rounded(deccontext.extended(), decnum.infinity(0))
+        Ok(_)  => test.fail("an infinity is not an integer under any mode")
+        Err(_) => test.assert(true)
+
+@test
+fn test_from_float_exact_shows_what_the_float_actually_held() [io]
+    // The honest conversion: every finite Float has an exact decimal
+    // value, and for 0.1 it is 55 digits long.
+    test.case("0.1 as a binary64 is a 55-digit decimal, exactly")
+    test.assert(decnum.digit_count(decconv.from_float_exact(0.1)) == 55)
+
+    test.case("0.5 is a power of two, so it is exactly 0.5")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(0.5)), "0.5")
+
+    test.case("and a whole number is a whole number")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(2.0)), "2")
+
+@test
+fn test_from_float_round_is_the_same_conversion_inside_a_context() [io]
+    test.case("0.1 rounded to nine digits, with the flags saying what happened")
+    match decconv.from_float_round(deccontext.extended(), 0.1)
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert(decnum.digit_count(o.value) == 9)
+            test.assert(o.flags.inexact)
+            test.assert(o.flags.rounded)
+
+    test.case("0.5 is exact in both directions and raises nothing")
+    match decconv.from_float_round(deccontext.extended(), 0.5)
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(not o.flags.inexact)
+
+@test
+fn test_to_float_is_correctly_rounded_and_says_when_it_lost_something() [io]
+    test.case("0.5 crosses back exactly")
+    match decconv.to_float(deccontext.extended(), parsed("0.5"))
+        Err(e) => test.fail(e.message())
+        Ok(f)  => test.assert_approx(f, 0.5, 0.0)
+
+    test.case("0.1 does not, and is_float_exact is the cheap way to know beforehand")
+    test.assert(not decconv.is_float_exact(parsed("0.1")))
+    test.assert(decconv.is_float_exact(parsed("0.5")))
+    test.assert(decconv.is_float_exact(parsed("2")))
+
+    test.case("a ledger amount is almost never exactly a Float")
+    test.assert(not decconv.is_float_exact(parsed("19.99")))
+
+    test.case("and the value still converts, to the nearest Float")
+    match decconv.to_float(deccontext.extended(), parsed("0.1"))
+        Err(e) => test.fail(e.message())
+        Ok(f)  => test.assert_approx(f, 0.1, 0.000000001)

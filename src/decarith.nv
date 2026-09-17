@@ -1,0 +1,525 @@
+// decarith.nv — the arithmetic, all of it under a context.
+//
+// EVERY OPERATION HAS THE SAME SHAPE.  The context first, the operands
+// after, and a `Result<DecOutcome, DecFault>` back.  There is no
+// context-free `add` beside the context-taking one, and that is
+// deliberate: the precision a sum was computed at is the most
+// important fact about the sum, and an API with two forms is an API
+// where the important one is the one nobody calls.
+//
+// WHAT AN OPERATION DOES, IN ORDER.  The specification defines each
+// operation as an exact mathematical result followed by a single
+// rounding to the context's precision.  Nothing is rounded twice —
+// `fused_multiply_add` exists precisely because `add(ctx, multiply(ctx,
+// a, b), c)` rounds the product before adding it, and the two answers
+// differ.  A caller adding a column of figures should add them with
+// one call each and read the flags, not round between them.
+//
+// DIVISION IS NOT EXACT AND SAYS SO.  `divide` answers the exact
+// quotient when there is one — `1 / 8` is `0.125` with no flag — and
+// otherwise the quotient rounded to the context's precision with
+// `inexact` and `rounded` set.  A caller that wants `1 / 3` to be a
+// fault rather than a value arms the inexact trap, which is what
+// `deccontext.money` does.
+//
+// QUANTIZE IS THE MONEY OPERATION.  A price is not "a number"; it is a
+// number at a scale — two decimal places for most currencies — and
+// `quantize` is how a computed value is brought to that scale.  It
+// rounds by the context's mode and refuses, rather than silently
+// losing digits, when the result would need more significant digits
+// than the context allows.  `decarith.rescale` is the same operation
+// with the target exponent written as a number instead of taken from
+// another number.
+
+// The sum, rounded to the context.
+//
+// Exact when the sum fits in the context's precision, which for two
+// two-place amounts it does.  `infinity + -infinity` is an invalid
+// operation.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("0.1")
+//         Err(e) => println(e.message())
+//         Ok(a)  =>
+//             match decarith.add(deccontext.extended(), a, a)
+//                 Ok(o)  => println(dectext.to_sci_string(o.value))   // 0.2
+//                 Err(e) => println(e.message())
+// ```
+pub fn add(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.add")
+
+// The difference, rounded to the context.
+//
+// `subtract(ctx, a, b)` is `add(ctx, a, negate_value(b))` and raises
+// the same conditions.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.subtract(deccontext.extended(), decnum.one(), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 0
+//         Err(e) => println(e.message())
+// ```
+pub fn subtract(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.subtract")
+
+// The product, rounded to the context.
+//
+// The exponent of an exact product is the sum of the operands'
+// exponents, so a two-place amount times a four-place rate is a
+// six-place product before any rounding.  That is why a money
+// calculation multiplies first and quantizes afterwards rather than
+// quantizing between steps.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.10")
+//         Err(e) => println(e.message())
+//         Ok(a)  =>
+//             match decarith.multiply(deccontext.extended(), a, a)
+//                 Ok(o)  => println(dectext.to_sci_string(o.value))   // 1.2100
+//                 Err(e) => println(e.message())
+// ```
+pub fn multiply(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.multiply")
+
+// The quotient, rounded to the context.
+//
+// A non-zero number divided by zero raises division-by-zero and, when
+// it is not trapped, answers a signed infinity.  `0 / 0` is an invalid
+// operation.  An exact quotient carries no flags; an inexact one
+// carries `inexact` and `rounded`.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("8")
+//         Err(e) => println(e.message())
+//         Ok(eight) =>
+//             match decarith.divide(deccontext.extended(), decnum.one(), eight)
+//                 Ok(o)  => println("${dectext.to_sci_string(o.value)} ${o.flags.inexact}")   // 0.125 false
+//                 Err(e) => println(e.message())
+// ```
+pub fn divide(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.divide")
+
+// The integer part of the quotient, truncated toward zero.
+//
+// The specification's `divide-integer`: the result has an exponent of
+// 0 and is never rounded.  When the integer quotient would need more
+// digits than the context's precision, the operation is invalid rather
+// than rounded, because a truncated integer quotient is not an
+// approximation of anything.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("7")
+//         Err(e) => println(e.message())
+//         Ok(seven) =>
+//             match dectext.parse("2")
+//                 Err(e) => println(e.message())
+//                 Ok(two) =>
+//                     match decarith.divide_integer(deccontext.extended(), seven, two)
+//                         Ok(o)  => println(dectext.to_sci_string(o.value))   // 3
+//                         Err(e) => println(e.message())
+// ```
+pub fn divide_integer(ctx: DecContext, left: Decimal,
+                      right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.divide_integer")
+
+// The remainder after `divide_integer`.
+//
+// Its sign is the sign of the dividend, which is what the
+// specification and every language's `%` on integers agree on.  A
+// remainder by zero is an invalid operation.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("7")
+//         Err(e) => println(e.message())
+//         Ok(seven) =>
+//             match dectext.parse("2")
+//                 Err(e) => println(e.message())
+//                 Ok(two) =>
+//                     match decarith.remainder(deccontext.extended(), seven, two)
+//                         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1
+//                         Err(e) => println(e.message())
+// ```
+pub fn remainder(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.remainder")
+
+// The remainder with the quotient rounded to NEAREST rather than
+// truncated, so the result can be negative for a positive dividend.
+//
+// The specification's `remainder-near`, and IEEE 754's `remainder`.
+// `remainder_near(10, 3)` is `1` and `remainder_near(11, 3)` is `-1`.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("11")
+//         Err(e) => println(e.message())
+//         Ok(a)  =>
+//             match dectext.parse("3")
+//                 Err(e) => println(e.message())
+//                 Ok(b)  =>
+//                     match decarith.remainder_near(deccontext.extended(), a, b)
+//                         Ok(o)  => println(dectext.to_sci_string(o.value))   // -1
+//                         Err(e) => println(e.message())
+// ```
+pub fn remainder_near(ctx: DecContext, left: Decimal,
+                      right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.remainder_near")
+
+// `left * right + addend`, with ONE rounding at the end.
+//
+// The specification's `fused-multiply-add`.  It differs from
+// `add(ctx, multiply(ctx, a, b), c)` whenever the exact product needs
+// more digits than the context keeps, which is most of the time, and
+// it is the operation a dot product and a polynomial evaluation
+// should use.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     let one = decnum.one()
+//     match decarith.fused_multiply_add(deccontext.extended(), one, one, one)
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 2
+//         Err(e) => println(e.message())
+// ```
+pub fn fused_multiply_add(ctx: DecContext, left: Decimal, right: Decimal,
+                          addend: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.fused_multiply_add")
+
+// The magnitude, rounded to the context.
+//
+// The specification's `abs`, which rounds: `abs` of a number longer
+// than the precision is shortened, and the flags say so.
+// `decarith.copy_abs` is the sign change with no rounding.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.abs(deccontext.extended(), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1
+//         Err(e) => println(e.message())
+// ```
+pub fn abs(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.abs")
+
+// The negation, rounded to the context: the specification's unary
+// minus, which is `0 - d` and therefore turns `-0` into `0`.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.minus(deccontext.extended(), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // -1
+//         Err(e) => println(e.message())
+// ```
+pub fn minus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.minus")
+
+// The specification's unary PLUS: the number brought inside the
+// context, which is the only thing it does.
+//
+// `plus` is how a caller rounds a value it parsed exactly to the
+// precision it is going to work at.  It is not a no-operation, and
+// the flags are the reason it is useful.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.plus(deccontext.with_precision(deccontext.extended(), 2), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1
+//         Err(e) => println(e.message())
+// ```
+pub fn plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.plus")
+
+// The sign flipped, with NO rounding and no condition raised.
+//
+// The specification's `copy-negate`.  `-0` becomes `0` and a NaN keeps
+// its payload.  Use this where the sign is being moved around rather
+// than computed with; `minus` is the arithmetic operation.
+//
+// ```novo
+// use decarith
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     println(dectext.to_sci_string(decarith.copy_negate(decnum.one())))   // -1
+// ```
+pub fn copy_negate(d: Decimal) -> Decimal
+    todo("decimal-nv.decarith.copy_negate")
+
+// The sign cleared, with no rounding and no condition raised: the
+// specification's `copy-abs`.
+//
+// ```novo
+// use decarith
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     println(dectext.to_sci_string(decarith.copy_abs(decnum.one())))   // 1
+// ```
+pub fn copy_abs(d: Decimal) -> Decimal
+    todo("decimal-nv.decarith.copy_abs")
+
+// `base` raised to an integer power, rounded to the context.
+//
+// The exponent is an `Int` rather than a `Decimal` because that is the
+// case with an exact answer: a decimal raised to a decimal power is a
+// transcendental function, and this package does not have one.  A
+// negative power is the reciprocal and is usually inexact.  `0` to the
+// power `0` is an invalid operation.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.1")
+//         Err(e) => println(e.message())
+//         Ok(b)  =>
+//             match decarith.power_int(deccontext.extended(), b, 2)
+//                 Ok(o)  => println(dectext.to_sci_string(o.value))   // 1.21
+//                 Err(e) => println(e.message())
+// ```
+pub fn power_int(ctx: DecContext, base: Decimal, exponent: Int) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.power_int")
+
+// The square root, correctly rounded to the context.
+//
+// The specification's `square-root`: the result is the representable
+// number closest to the exact root, so it is inexact whenever the root
+// is irrational.  A negative operand is an invalid operation; the
+// square root of `-0` is `-0`.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("2")
+//         Err(e) => println(e.message())
+//         Ok(two) =>
+//             match decarith.sqrt(deccontext.extended(), two)
+//                 Ok(o)  => println("${o.flags.inexact}")   // true
+//                 Err(e) => println(e.message())
+// ```
+pub fn sqrt(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.sqrt")
+
+// `d` re-expressed with the same exponent as `pattern`, rounded by the
+// context's mode.
+//
+// THE MONEY OPERATION.  `quantize(ctx, total, cents)` where `cents` is
+// any number with exponent -2 gives the total to two decimal places.
+// The VALUE of `pattern` is ignored entirely; only its exponent is
+// read, which is why the argument is a number and not an integer and
+// why `deccompare.same_quantum` is the predicate that checks the
+// result.
+//
+// It refuses rather than approximates: when the result would need more
+// significant digits than the context's precision,
+// `DecQuantizeImpossible` names how many were needed.  Quantizing an
+// infinity to a finite exponent is an invalid operation.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("2.34567")
+//         Err(e) => println(e.message())
+//         Ok(v)  =>
+//             match dectext.parse("0.01")
+//                 Err(e) => println(e.message())
+//                 Ok(cents) =>
+//                     match decarith.quantize(deccontext.money(2), v, cents)
+//                         Ok(o)  => println(dectext.to_sci_string(o.value))   // 2.35
+//                         Err(e) => println(e.message())
+// ```
+pub fn quantize(ctx: DecContext, d: Decimal, pattern: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.quantize")
+
+// `quantize` with the target exponent written as a number.
+//
+// The specification's `rescale`.  `rescale(ctx, v, -2)` and
+// `quantize(ctx, v, <anything with exponent -2>)` are the same
+// operation; this form is the one to use when the scale is a
+// configuration value rather than another amount.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("2.34567")
+//         Err(e) => println(e.message())
+//         Ok(v)  =>
+//             match decarith.rescale(deccontext.money(2), v, -2)
+//                 Ok(o)  => println(dectext.to_sci_string(o.value))   // 2.35
+//                 Err(e) => println(e.message())
+// ```
+pub fn rescale(ctx: DecContext, d: Decimal, exponent: Int) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.rescale")
+
+// The nearest integer, rounded by the context's mode, WITHOUT raising
+// inexact.
+//
+// The specification's `round-to-integral-value`.  Rounding a value to
+// a whole number is an intended operation rather than a loss, so this
+// is the form that does not flag one.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("2.5")
+//         Err(e) => println(e.message())
+//         Ok(v)  =>
+//             match decarith.round_to_integral_value(deccontext.extended(), v)
+//                 Ok(o)  => println("${dectext.to_sci_string(o.value)} ${o.flags.inexact}")   // 2 false
+//                 Err(e) => println(e.message())
+// ```
+pub fn round_to_integral_value(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.round_to_integral_value")
+
+// The nearest integer, rounded by the context's mode, RAISING inexact
+// when a fractional part was discarded.
+//
+// The specification's `round-to-integral-exact`, and the pair to the
+// one above.  A caller that must know whether the value was already a
+// whole number wants this one; under a context with inexact trapped it
+// is the operation that refuses a fractional value.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("2.5")
+//         Err(e) => println(e.message())
+//         Ok(v)  =>
+//             match decarith.round_to_integral_exact(deccontext.extended(), v)
+//                 Ok(o)  => println("${o.flags.inexact}")   // true
+//                 Err(e) => println(e.message())
+// ```
+pub fn round_to_integral_exact(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.round_to_integral_exact")
+
+// The same value with its trailing zeros removed.
+//
+// The specification's `reduce`.  `1.200` becomes `1.2`, and a zero of
+// any exponent becomes `0`.  This is the one operation in the package
+// that deliberately discards the scale, so a ledger does not call it
+// and a comparison of computed results does.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use dectext
+//
+// fn main() [io]
+//     match dectext.parse("1.200")
+//         Err(e) => println(e.message())
+//         Ok(v)  =>
+//             match decarith.reduce(deccontext.extended(), v)
+//                 Ok(o)  => println(dectext.to_sci_string(o.value))   // 1.2
+//                 Err(e) => println(e.message())
+// ```
+pub fn reduce(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.reduce")
+
+// The next representable number toward positive infinity, in this
+// context.
+//
+// The specification's `next-plus`.  Together with `next_minus` it is
+// how a test asks "is this answer within one unit in the last place",
+// which is the accuracy claim a correctly rounded operation makes.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.next_plus(deccontext.extended(), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1.00000001
+//         Err(e) => println(e.message())
+// ```
+pub fn next_plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.next_plus")
+
+// The next representable number toward negative infinity, in this
+// context: the specification's `next-minus`.
+//
+// ```novo
+// use decarith
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match decarith.next_minus(deccontext.extended(), decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 0.999999999
+//         Err(e) => println(e.message())
+// ```
+pub fn next_minus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.decarith.next_minus")

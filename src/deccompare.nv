@@ -1,0 +1,208 @@
+// deccompare.nv — the two orders, and why a package needs both.
+//
+// THE NUMERICAL ORDER IS NOT AN ORDER.  `compare` answers the
+// mathematical relation between two values, and that relation is
+// partial: a NaN is neither less than, equal to nor greater than
+// anything, including itself.  That is correct arithmetic and it is
+// useless for sorting, because a sort needs a relation that is defined
+// on every pair.
+//
+// So there are two.  `compare` is the arithmetic comparison and it
+// answers a NaN when either operand is a NaN.  `compare_total` is the
+// specification's TOTAL ORDER: it is defined on every pair of
+// numbers, it never answers a NaN, and it is the one to sort with.
+//
+// WHAT THE TOTAL ORDER DOES THAT THE NUMERICAL ONE DOES NOT.  Three
+// things, in the specification's order:
+//
+//   * `-0` sorts before `+0`, where `compare` says they are equal;
+//   * two numbers with the same value but different exponents are
+//     ordered by exponent — `1.0` sorts before `1.00` for a positive
+//     number and after it for a negative one — where `compare` says
+//     they are equal;
+//   * the NaNs sort outside the finite numbers and the infinities:
+//     `-sNaN`, `-NaN`, `-Infinity`, the negative finite numbers,
+//     `-0`, `+0`, the positive finite numbers, `+Infinity`, `+NaN`,
+//     `+sNaN`.
+//
+// A caller sorting a column of prices wants `compare_total`.  A caller
+// asking "is this total above the limit" wants `compare`, and has to
+// handle the NaN arm — which is the point of making it visible.
+//
+// WHY THE ANSWER IS A `Decimal` AND NOT AN `Int`.  The specification
+// defines `compare` as answering a number: `-1`, `0`, `1` or NaN.  An
+// `Int` cannot carry the NaN arm, and an `?Int` would make the NaN
+// case look like a failure rather than an answer.  `compare_total`,
+// which has no NaN arm, answers an `Int`.
+
+// The arithmetic comparison: `-1`, `0`, `1`, or a NaN when either
+// operand is a NaN.
+//
+// The values are compared, not the representations, so `1.0` and
+// `1.00` compare equal and `-0` and `0` compare equal.  A signalling
+// NaN raises invalid-operation.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match deccompare.compare(deccontext.extended(), decnum.one(), decnum.zero())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1
+//         Err(e) => println(e.message())
+// ```
+pub fn compare(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.compare")
+
+// `compare`, but a quiet NaN operand raises invalid-operation instead
+// of answering a NaN.
+//
+// The specification's `compare-signal`.  Use it where a NaN reaching
+// the comparison means a bug upstream and should stop the calculation
+// under a context that traps invalid-operation.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decnum
+//
+// fn main() [io]
+//     match deccompare.compare_signal(deccontext.extended(), decnum.quiet_nan(), decnum.one())
+//         Ok(o)  => println("${o.flags.invalid_operation}")   // true
+//         Err(e) => println(e.message())
+// ```
+pub fn compare_signal(ctx: DecContext, left: Decimal,
+                      right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.compare_signal")
+
+// The specification's TOTAL ORDER: `-1`, `0` or `1`, on every pair.
+//
+// Defined on NaNs, sensitive to the exponent, and never raising a
+// condition — so it takes no context and cannot fail.  This is the
+// comparison to sort with, and `0` from it means the two numbers are
+// the same REPRESENTATION, not merely the same value.
+//
+// ```novo
+// use deccompare
+// use decnum
+//
+// fn main() [io]
+//     println("${deccompare.compare_total(decnum.zero(), decnum.quiet_nan())}")   // -1
+// ```
+pub fn compare_total(left: Decimal, right: Decimal) -> Int
+    todo("decimal-nv.deccompare.compare_total")
+
+// The total order on the magnitudes: `compare_total` of the two
+// numbers with their signs cleared.
+//
+// The specification's `compare-total-magnitude`.
+//
+// ```novo
+// use deccompare
+// use decarith
+// use decnum
+//
+// fn main() [io]
+//     println("${deccompare.compare_total_magnitude(decarith.copy_negate(decnum.one()), decnum.one())}")   // 0
+// ```
+pub fn compare_total_magnitude(left: Decimal, right: Decimal) -> Int
+    todo("decimal-nv.deccompare.compare_total_magnitude")
+
+// Whether the two numbers have the same exponent.
+//
+// The specification's `same-quantum`, and the predicate a ledger
+// asserts after a `quantize`: "this amount is at the currency's
+// scale".  Two NaNs have the same quantum, and so do two infinities;
+// a NaN and a finite number do not.  It raises no condition and takes
+// no context.
+//
+// ```novo
+// use deccompare
+// use decnum
+//
+// fn main() [io]
+//     println("${deccompare.same_quantum(decnum.zero(), decnum.one())}")   // true
+// ```
+pub fn same_quantum(left: Decimal, right: Decimal) -> Bool
+    todo("decimal-nv.deccompare.same_quantum")
+
+// The smaller of two numbers, rounded to the context.
+//
+// The specification's `min`: when one operand is a NaN the other is
+// returned, which is what makes a reduction over a column with a
+// missing value give an answer rather than a NaN.  When both are NaNs
+// the result is a NaN.  When the values are equal the one with the
+// smaller exponent is chosen for a positive pair, so the answer is
+// stable.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match deccompare.min(deccontext.extended(), decnum.one(), decnum.zero())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 0
+//         Err(e) => println(e.message())
+// ```
+pub fn min(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.min")
+
+// The larger of two numbers, rounded to the context: the
+// specification's `max`, with the same NaN rule as `min`.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     match deccompare.max(deccontext.extended(), decnum.one(), decnum.zero())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // 1
+//         Err(e) => println(e.message())
+// ```
+pub fn max(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.max")
+
+// `min` on the magnitudes: the specification's `min-magnitude`.
+//
+// When the magnitudes are equal the smaller-signed operand wins, so
+// `min_magnitude(-1, 1)` is `-1`.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decarith
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     let minus_one = decarith.copy_negate(decnum.one())
+//     match deccompare.min_magnitude(deccontext.extended(), minus_one, decnum.one())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // -1
+//         Err(e) => println(e.message())
+// ```
+pub fn min_magnitude(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.min_magnitude")
+
+// `max` on the magnitudes: the specification's `max-magnitude`.
+//
+// ```novo
+// use deccompare
+// use deccontext
+// use decarith
+// use decnum
+// use dectext
+//
+// fn main() [io]
+//     let minus_one = decarith.copy_negate(decnum.one())
+//     match deccompare.max_magnitude(deccontext.extended(), minus_one, decnum.zero())
+//         Ok(o)  => println(dectext.to_sci_string(o.value))   // -1
+//         Err(e) => println(e.message())
+// ```
+pub fn max_magnitude(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
+    todo("decimal-nv.deccompare.max_magnitude")

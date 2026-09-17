@@ -1,0 +1,106 @@
+// decfault.nv — the one thing that can go wrong, and the nine ways it
+// does.
+//
+// WHY A CONDITION IS SOMETIMES A FLAG AND SOMETIMES AN ERROR.  IEEE
+// 754-2008 and the General Decimal Arithmetic Specification do not
+// have exceptions.  They have eight CONDITIONS, and every condition
+// does two things: it sets a flag in the context, and — if the same
+// condition is armed as a TRAP in that context — it stops the
+// operation.  So the same event, an inexact result, is a fact to be
+// recorded in a scientific calculation and a fault to be refused in a
+// billing run, and which one it is belongs to the context, not to the
+// operation.
+//
+// This package spells that as it is: an untrapped condition is a flag
+// on the `DecOutcome` the operation answers, and a trapped one is the
+// `Err` arm.  `DecFault` is therefore the list of the conditions that
+// can be armed plus the two faults that are not conditions at all —
+// a string that is not a number, and a context that describes no
+// arithmetic.
+//
+// WHY EVERY VARIANT CARRIES ITS NUMBERS.  A trapped overflow whose
+// message does not print the context's exponent limit sends the reader
+// to the source to find out which context was in force.  Every variant
+// holds what it compared, and `message` prints both sides.
+//
+// WHY THE VARIANT NAMES ARE ALL Dec-PREFIXED.  An enum variant is
+// constructed by its bare name across the whole assembly, so
+// `Overflow` declared here would bind every `Overflow` in any program
+// that also depends on a package that declared one.
+
+// What a decimal operation could not do.
+//
+// ```novo
+// use decfault
+//
+// fn main() [io]
+//     let e = DecDivisionByZero("1 / 0")
+//     println(e.message())
+// ```
+pub enum DecFault
+    // The text is not a numeric string.  Carries the text, because
+    // the useful message names the input that was rejected.  The
+    // grammar is in the General Decimal Arithmetic Specification,
+    // "to-number"; `dectext.parse` is the function that raises this.
+    DecBadSyntax(input: Str)
+    // A finite non-zero number was divided by zero, and the
+    // division-by-zero condition is trapped in this context.  The
+    // untrapped answer is a signed infinity.
+    DecDivisionByZero(what: Str)
+    // An operation has no defined result: `0 / 0`, `infinity -
+    // infinity`, the square root of a negative number, a remainder by
+    // zero, or an operand that is a signalling NaN.  The untrapped
+    // answer is a quiet NaN.  `what` names the operation and its
+    // operands.
+    DecInvalidOperation(what: Str)
+    // The adjusted exponent of a rounded result is greater than the
+    // context's `emax`, and overflow is trapped.  The untrapped answer
+    // depends on the rounding mode: infinity, or the largest finite
+    // number.
+    DecOverflow(adjusted_exponent: Int, emax: Int)
+    // The result is subnormal AND inexact, and underflow is trapped.
+    // Subnormal alone is not underflow: the specification requires
+    // both, which is why a subnormal exact result raises only the
+    // subnormal flag.
+    DecUnderflow(adjusted_exponent: Int, emin: Int)
+    // The result is not exactly the mathematical result, and inexact
+    // is trapped.  This is the condition a money calculation arms and
+    // a scientific one does not.
+    DecInexact(what: Str)
+    // A result was rounded — digits were discarded, whether or not
+    // they were zero — and rounded is trapped.
+    DecRounded(digits_discarded: Int)
+    // A result's exponent was brought inside the context's range by
+    // adding zeros to the coefficient, and clamped is trapped.
+    DecClamped(from_exponent: Int, to_exponent: Int)
+    // The result of a `quantize` or a `rescale` would need more
+    // significant digits than the context allows.  The specification
+    // makes this an invalid-operation; it is separate here because the
+    // fix is different — raise the precision or ask for a coarser
+    // exponent — and a caller that cannot tell the two apart cannot
+    // do either.
+    DecQuantizeImpossible(digits_needed: Int, precision: Int)
+    // A conversion out of `Decimal` cannot be made: `to_int_exact` on
+    // a number with a fractional part, or any conversion of an
+    // infinity or a NaN to an `Int`.  `what` says which.
+    DecNotConvertible(what: Str)
+    // The context itself describes no arithmetic: a precision below
+    // 1, or an `emin` above its `emax`.  Found by `deccontext.check`,
+    // ideally where the context is built rather than on the first
+    // operation that uses it.
+    DecContextInvalid(field: Str)
+
+// `DecFault` is an `Error`, which is what lets `Result<T, DecFault>`
+// exist at all (SPEC § 3.4).
+impl Error for DecFault
+    // The one-line message: what condition fired, and the numbers that
+    // made it fire.
+    //
+    // It names the condition by the specification's own word —
+    // "overflow", "invalid operation", "inexact" — so a reader can
+    // look it up, and it prints both sides of every comparison so the
+    // reader does not have to.
+    //
+    // Panics with `not implemented` until the bodies land.
+    fn message(self) -> Str
+        todo("decimal-nv.DecFault.message")

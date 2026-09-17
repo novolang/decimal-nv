@@ -1,0 +1,161 @@
+// dectext_tests.nv — the round trip, which is the whole reason a
+// decimal number exists.
+//
+// RED ON PURPOSE: every assertion reaches `not implemented:
+// decimal-nv.dectext.<fn>`.
+//
+// The reference values are the General Decimal Arithmetic
+// Specification's own, from "to-number", "to-scientific-string" and
+// "to-engineering-string".  Each case below is one of its worked
+// examples.
+
+use std.test
+use dectext
+use decnum
+use deccontext
+
+@test
+fn test_a_parse_reads_every_digit_that_was_written() [io]
+    test.case("1.20 keeps its trailing zero: three digits at exponent -2")
+    match dectext.parse("1.20")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.digit_count(d) == 3)
+            test.assert(decnum.exponent_of(d) == -2)
+
+    test.case("1.2 is a different representation of the same value")
+    match dectext.parse("1.2")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.digit_count(d) == 2)
+            test.assert(decnum.exponent_of(d) == -1)
+
+    test.case("an exponent is read as written — 1.23E+5 is 123 at exponent 3")
+    match dectext.parse("1.23E+5")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.coefficient(d) == [1, 2, 3])
+            test.assert(decnum.exponent_of(d) == 3)
+
+    test.case("a sign is a sign, and -0 is a zero that is signed")
+    match dectext.parse("-0")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.is_zero(d))
+            test.assert(decnum.is_signed(d))
+
+@test
+fn test_the_specials_have_spellings_and_they_are_case_insensitive() [io]
+    test.case("Infinity, Inf and -inf")
+    match dectext.parse("Infinity")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert(decnum.is_infinite(d))
+    match dectext.parse("-inf")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.is_infinite(d))
+            test.assert(decnum.is_signed(d))
+
+    test.case("NaN and sNaN are different numbers")
+    match dectext.parse("NaN")
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.is_nan(d))
+            test.assert(not decnum.is_signaling_nan(d))
+    match dectext.parse("sNaN")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert(decnum.is_signaling_nan(d))
+
+@test
+fn test_text_that_is_not_a_number_is_refused_and_says_what_it_was() [io]
+    test.case("an empty string names no number")
+    match dectext.parse("")
+        Ok(_)  => test.fail("the empty string is not a numeric string")
+        Err(_) => test.assert(true)
+
+    test.case("two decimal points, a bare sign, and a word")
+    match dectext.parse("1.2.3")
+        Ok(_)  => test.fail("at most one decimal point")
+        Err(_) => test.assert(true)
+    match dectext.parse("-")
+        Ok(_)  => test.fail("a sign alone is not a number")
+        Err(_) => test.assert(true)
+    match dectext.parse("twelve")
+        Ok(_)  => test.fail("a word is not a number")
+        Err(_) => test.assert(true)
+
+@test
+fn test_is_numeric_string_answers_the_same_question_without_the_number() [io]
+    test.case("what parse accepts, this accepts")
+    test.assert(dectext.is_numeric_string("-1.2E+3"))
+    test.assert(dectext.is_numeric_string("Infinity"))
+    test.assert(not dectext.is_numeric_string("1.2.3"))
+    test.assert(not dectext.is_numeric_string(""))
+
+@test
+fn test_to_sci_string_is_the_specifications_canonical_form() [io]
+    // Its rule: write an exponent when the exponent is positive, or
+    // when the adjusted exponent is less than -6.  Never otherwise.
+    test.case("1.20 prints back as 1.20")
+    match dectext.parse("1.20")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_sci_string(d), "1.20")
+
+    test.case("0.000001 is still written in full — adjusted exponent -6")
+    match dectext.parse("0.000001")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_sci_string(d), "0.000001")
+
+    test.case("0.0000001 crosses the boundary and becomes 1E-7")
+    match dectext.parse("0.0000001")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_sci_string(d), "1E-7")
+
+    test.case("a positive exponent is always written")
+    match dectext.parse("123E+1")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_sci_string(d), "1.23E+3")
+
+@test
+fn test_to_eng_string_puts_the_exponent_on_a_multiple_of_three() [io]
+    test.case("1.23E+8 is 123E+6 to an engineer")
+    match dectext.parse("1.23E+8")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_eng_string(d), "123E+6")
+
+    test.case("1E+3 is written out as 1000 rather than as an exponent")
+    match dectext.parse("1E+3")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_eng_string(d), "1000")
+
+@test
+fn test_to_plain_string_never_writes_an_exponent() [io]
+    // What a ledger line prints, and what a payment API that would
+    // reject `1E+2` has to be given.
+    test.case("1E-7 written out")
+    match dectext.parse("1E-7")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_plain_string(d), "0.0000001")
+
+    test.case("1E+3 written out")
+    match dectext.parse("1E+3")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert_eq_str(dectext.to_plain_string(d), "1000")
+
+@test
+fn test_parse_in_rounds_where_parse_does_not() [io]
+    // The one-line difference between the two, and the reason they
+    // are two functions: a default argument that silently rounds an
+    // invoice total is the failure this package exists to prevent.
+    test.case("parse takes all thirteen digits")
+    match dectext.parse("1.234567890123")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert(decnum.digit_count(d) == 13)
+
+    test.case("parse_in rounds to the context's nine, and says it did")
+    match dectext.parse_in(deccontext.extended(), "1.234567890123")
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert(decnum.digit_count(o.value) == 9)
+            test.assert(o.flags.inexact)
+            test.assert(o.flags.rounded)

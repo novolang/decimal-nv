@@ -1,0 +1,109 @@
+// decnum_tests.nv — the representation: a sign, a digit list and an
+// exponent, and what each of the three is for.
+//
+// RED ON PURPOSE: every assertion here reaches `not implemented:
+// decimal-nv.decnum.<fn>`.  The suite is the specification the
+// implementation has to satisfy, written before the implementation.
+//
+// The reference values are the General Decimal Arithmetic
+// Specification's own, from its "Introduction" and "Arithmetic
+// operations" sections.
+
+use std.test
+use decnum
+use dectext
+use deccontext
+
+@test
+fn test_a_finite_number_is_a_sign_a_coefficient_and_an_exponent() [io]
+    test.case("1.20 is coefficient 120 at exponent -2 — three digits, not two")
+    match decnum.finite(0, [1, 2, 0], -2)
+        Err(e) => test.fail(e.message())
+        Ok(d)  =>
+            test.assert(decnum.sign_of(d) == 0)
+            test.assert(decnum.coefficient(d) == [1, 2, 0])
+            test.assert(decnum.exponent_of(d) == -2)
+            test.assert(decnum.digit_count(d) == 3)
+
+    test.case("the adjusted exponent is exponent + digits - 1, which is what the limits are about")
+    match decnum.finite(0, [1, 2, 0], -2)
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert(decnum.adjusted_exponent(d) == 0)
+
+@test
+fn test_a_coefficient_digit_outside_zero_to_nine_is_refused() [io]
+    test.case("a digit of 10 is not a decimal digit")
+    match decnum.finite(0, [1, 10], 0)
+        Ok(_)  => test.fail("[1, 10] is not a coefficient")
+        Err(_) => test.assert(true)
+
+    test.case("an empty coefficient names no number")
+    match decnum.finite(0, [], 0)
+        Ok(_)  => test.fail("a finite number has at least one digit")
+        Err(_) => test.assert(true)
+
+    test.case("a sign that is neither 0 nor 1 is refused")
+    match decnum.finite(2, [1], 0)
+        Ok(_)  => test.fail("the sign is 0 or 1")
+        Err(_) => test.assert(true)
+
+@test
+fn test_zero_and_one_are_the_two_constants_every_caller_needs() [io]
+    test.case("zero is a single digit at exponent 0, positive")
+    let z = decnum.zero()
+    test.assert(decnum.is_zero(z))
+    test.assert(decnum.digit_count(z) == 1)
+    test.assert(decnum.exponent_of(z) == 0)
+    test.assert(not decnum.is_signed(z))
+
+    test.case("one is a single digit too")
+    let o = decnum.one()
+    test.assert(not decnum.is_zero(o))
+    test.assert(decnum.digit_count(o) == 1)
+
+@test
+fn test_the_specials_are_values_and_not_error_returns() [io]
+    test.case("an infinity is finite-free but still a number")
+    let inf = decnum.infinity(1)
+    test.assert(decnum.is_infinite(inf))
+    test.assert(not decnum.is_finite(inf))
+    test.assert(decnum.is_signed(inf))
+
+    test.case("a quiet NaN propagates; a signalling NaN faults")
+    test.assert(decnum.is_nan(decnum.quiet_nan()))
+    test.assert(not decnum.is_signaling_nan(decnum.quiet_nan()))
+    test.assert(decnum.is_nan(decnum.signaling_nan()))
+    test.assert(decnum.is_signaling_nan(decnum.signaling_nan()))
+
+@test
+fn test_normal_and_subnormal_are_questions_about_a_context() [io]
+    // A number is not subnormal by itself.  It is subnormal in a
+    // context whose `emin` it falls below, which is why both
+    // predicates take one.
+    let ctx = deccontext.extended()
+
+    test.case("one is normal in the extended context")
+    test.assert(decnum.is_normal(ctx, decnum.one()))
+    test.assert(not decnum.is_subnormal(ctx, decnum.one()))
+
+    test.case("a zero is neither normal nor subnormal")
+    test.assert(not decnum.is_normal(ctx, decnum.zero()))
+    test.assert(not decnum.is_subnormal(ctx, decnum.zero()))
+
+@test
+fn test_class_name_is_the_specifications_ten_strings() [io]
+    let ctx = deccontext.extended()
+
+    test.case("the specification's number-class answers a name, not a number")
+    test.assert_eq_str(decnum.class_name(ctx, decnum.zero()), "+Zero")
+    test.assert_eq_str(decnum.class_name(ctx, decnum.one()), "+Normal")
+    test.assert_eq_str(decnum.class_name(ctx, decnum.infinity(1)), "-Infinity")
+    test.assert_eq_str(decnum.class_name(ctx, decnum.quiet_nan()), "NaN")
+    test.assert_eq_str(decnum.class_name(ctx, decnum.signaling_nan()), "sNaN")
+
+@test
+fn test_the_representation_survives_a_round_trip_through_text() [io]
+    test.case("1.20 parsed and printed is 1.20 — the trailing zero is data")
+    match dectext.parse("1.20")
+        Err(e) => test.fail(e.message())
+        Ok(d)  => test.assert(decnum.digit_count(d) == 3)

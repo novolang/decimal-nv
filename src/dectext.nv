@@ -31,6 +31,241 @@
 // what a ledger prints and what a caller passes to a payment API that
 // would reject `1E+2`.
 
+use decnum
+use deccontext
+use decfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// A byte folded to lower case, so that `Infinity` and `infinity` are
+// one word to the scanner.
+fn dt_fold(b: Int) -> Int
+    if b >= 65 and b <= 90
+        b + 32
+    else
+        b
+
+// Whether `word` is a prefix of `text` at byte `i`, ignoring case.
+fn dt_prefix(text: Str, i: Int, word: Str) -> Bool
+    let n = str.len(text)
+    let w = str.len(word)
+    if n - i < w
+        return false
+    var k = 0
+    while k < w
+        if dt_fold(str.byte_at_or(text, i + k, 0)) != str.byte_at_or(word, k, 0)
+            return false
+        k = k + 1
+    true
+
+// Whether every byte from `i` to the end is a decimal digit — which is
+// also true when there are none, the "NaN" with no payload case.
+fn dt_digits_only(text: Str, i: Int) -> Bool
+    let n = str.len(text)
+    var k = i
+    while k < n
+        let b = str.byte_at_or(text, k, 0)
+        if b < 48 or b > 57
+            return false
+        k = k + 1
+    true
+
+// Whether the byte at `k` is the exponent indicator.
+fn dt_is_exp(text: Str, k: Int) -> Bool
+    let b = str.byte_at_or(text, k, 0)
+    b == 69 or b == 101
+
+// The specification's numeric string syntax, decided in one pass and
+// with nothing allocated.  `parse` and `is_numeric_string` are the same
+// question — "is this text a number?" — so they are the same function,
+// and the one that has to answer with the number only has to walk a
+// string that has already been walked.
+fn dt_valid(text: Str) -> Bool
+    let n = str.len(text)
+    if n == 0
+        return false
+    var i = 0
+    let first = str.byte_at_or(text, 0, 0)
+    if first == 43 or first == 45
+        i = 1
+    if i == n
+        return false
+    if dt_prefix(text, i, "infinity")
+        return n - i == 8
+    if dt_prefix(text, i, "inf")
+        return n - i == 3
+    if dt_prefix(text, i, "snan")
+        return dt_digits_only(text, i + 4)
+    if dt_prefix(text, i, "nan")
+        return dt_digits_only(text, i + 3)
+    // the mantissa: digits, and at most one decimal point among them
+    var k = i
+    var seen_point = false
+    var seen_digit = false
+    while k < n and not dt_is_exp(text, k)
+        let b = str.byte_at_or(text, k, 0)
+        if b == 46
+            if seen_point
+                return false
+            seen_point = true
+        elif b >= 48 and b <= 57
+            seen_digit = true
+        else
+            return false
+        k = k + 1
+    if not seen_digit
+        return false
+    if k == n
+        return true
+    // the exponent: an indicator, an optional sign, and digits
+    k = k + 1
+    let sb = str.byte_at_or(text, k, 0)
+    if sb == 43 or sb == 45
+        k = k + 1
+    if k == n
+        return false
+    var exp_digits = 0
+    while k < n
+        let b = str.byte_at_or(text, k, 0)
+        if b < 48 or b > 57
+            return false
+        exp_digits = exp_digits + 1
+        k = k + 1
+    exp_digits > 0
+
+// The digit payload of a NaN as a coefficient, trimmed of its leading
+// zeros: `NaN007` is the payload 7.
+fn dt_payload(text: Str, i: Int) -> [Int]
+    var digits: [Int] = []
+    var k = i
+    while k < str.len(text)
+        digits = list.push(digits, str.byte_at_or(text, k, 0) - 48)
+        k = k + 1
+    decnum.dn_trim(digits)
+
+// A coefficient as text, one digit at a time.
+fn dt_digit_string(digits: [Int]) -> Str
+    var out = ""
+    for digit in digits
+        out = out + str.from_byte(48 + digit)
+    out
+
+// The coefficient with the decimal point placed after `k` digits: the
+// digits are padded on the right when `k` runs past the end — that is
+// how 700 is written for 7E+2 — and no point is written at all when
+// nothing follows it.
+fn dt_pointed(digits: [Int], k: Int) -> Str
+    let n = list.len(digits)
+    if k >= n
+        dt_digit_string(digits) + str.repeat("0", k - n)
+    else
+        dt_digit_string(list.slice(digits, 0, k)) + "." + dt_digit_string(list.slice(digits, k, n))
+
+// The exponent suffix of a scientific or engineering string, sign
+// always written.
+fn dt_exponent_suffix(e: Int) -> Str
+    if e < 0
+        "E-${0 - e}"
+    else
+        "E+${e}"
+
+// A leading minus sign, or nothing.
+fn dt_sign_string(sign: Int) -> Str
+    if sign == 1
+        "-"
+    else
+        ""
+
+// A NaN's payload as text.  A payload of zero prints as nothing:
+// `[0,qNaN,0]` is "NaN", per the specification's own example.
+fn dt_nan_payload(digits: [Int]) -> Str
+    if decnum.dn_is_zero(digits)
+        ""
+    else
+        dt_digit_string(digits)
+
+// The plain rendering: no exponent, ever.  Both `to_plain_string` and
+// the plain branch of the other two forms come through here, which is
+// why it takes the parts rather than a `Decimal`.
+fn dt_plain(digits: [Int], exponent: Int) -> Str
+    let n = list.len(digits)
+    if exponent >= 0
+        dt_digit_string(digits) + str.repeat("0", exponent)
+    elif n + exponent > 0
+        dt_digit_string(list.slice(digits, 0, n + exponent)) + "." + dt_digit_string(list.slice(digits, n + exponent, n))
+    else
+        "0." + str.repeat("0", 0 - exponent - n) + dt_digit_string(digits)
+
+// The floor of `a` divided by three.  `/` truncates toward zero, which
+// would put the engineering exponent of 7E-7 at -6 instead of -9.
+fn dt_floor_three(a: Int) -> Int
+    if a >= 0
+        a / 3
+    else
+        0 - (0 - a + 2) / 3
+
+// The scientific rendering of a finite number.
+fn dt_sci_finite(d: Decimal) -> Str
+    let n = list.len(d.digits)
+    let adjusted = d.exponent + n - 1
+    if d.exponent <= 0 and adjusted >= -6
+        dt_sign_string(d.sign) + dt_plain(d.digits, d.exponent)
+    else
+        dt_sign_string(d.sign) + dt_pointed(d.digits, 1) + dt_exponent_suffix(adjusted)
+
+// The engineering rendering of a zero.  A zero has no adjusted
+// exponent to place on a multiple of three, so the specification
+// instead fixed the exponent so that reading the string back recovers
+// the one the zero had: the smallest multiple of three at or above it,
+// and enough trailing zeros after the point to make up the difference.
+fn dt_eng_zero(exponent: Int) -> Str
+    var e3 = exponent
+    while e3 % 3 != 0
+        e3 = e3 + 1
+    if e3 == 0
+        if exponent >= 0
+            "0"
+        else
+            "0." + str.repeat("0", 0 - exponent)
+    elif e3 > exponent
+        "0." + str.repeat("0", e3 - exponent) + dt_exponent_suffix(e3)
+    else
+        "0" + dt_exponent_suffix(e3)
+
+// The engineering rendering of a finite number.
+//
+// The specification's rule: the same as the scientific form except that
+// the exponent, when one is written, is a multiple of three, which
+// moves the decimal point so that one, two or three characters stand
+// before it — `1.23E+8` is `123E+6` to an engineer.  A coefficient of a
+// single digit at adjusted exponent three is written out in full
+// (`1E+3` is `1000`) rather than as `1E+3`, which is what this
+// package's interface asks for and what the specification's own
+// `[0,7,1] -> "70"` example is the small end of.
+fn dt_eng_finite(d: Decimal) -> Str
+    let n = list.len(d.digits)
+    if decnum.dn_is_zero(d.digits)
+        return dt_sign_string(d.sign) + dt_eng_zero(d.exponent)
+    let adjusted = d.exponent + n - 1
+    if d.exponent <= 0 and adjusted >= -6
+        return dt_sign_string(d.sign) + dt_plain(d.digits, d.exponent)
+    if n == 1 and adjusted == 3
+        return dt_sign_string(d.sign) + dt_plain(d.digits, d.exponent)
+    let e3 = dt_floor_three(adjusted) * 3
+    var tail = ""
+    if e3 != 0
+        tail = dt_exponent_suffix(e3)
+    dt_sign_string(d.sign) + dt_pointed(d.digits, adjusted - e3 + 1) + tail
+
+// The special values, which print the same three ways.
+fn dt_special_string(d: Decimal) -> Str
+    if decnum.is_infinite(d)
+        dt_sign_string(d.sign) + "Infinity"
+    else if decnum.is_signaling_nan(d)
+        dt_sign_string(d.sign) + "sNaN" + dt_nan_payload(d.digits)
+    else
+        dt_sign_string(d.sign) + "NaN" + dt_nan_payload(d.digits)
+
 // The number this text denotes, exactly.
 //
 // Every digit written is a digit of the coefficient, so `"1.20"` has
@@ -49,7 +284,60 @@
 //         Err(e) => println(e.message())
 // ```
 pub fn parse(text: Str) -> Result<Decimal, DecFault>
-    todo("decimal-nv.dectext.parse")
+    if not dt_valid(text)
+        return Err(DecBadSyntax(text))
+    let n = str.len(text)
+    let first = str.byte_at_or(text, 0, 0)
+    var sign = 0
+    var i = 0
+    if first == 43 or first == 45
+        i = 1
+        if first == 45
+            sign = 1
+    if dt_prefix(text, i, "infinity") or dt_prefix(text, i, "inf")
+        return Ok(decnum.infinity(sign))
+    if dt_prefix(text, i, "snan")
+        return Ok(Decimal { sign: sign,
+            digits: dt_payload(text, i + 4),
+            exponent: 0,
+            special: DecSignalingNan })
+    if dt_prefix(text, i, "nan")
+        return Ok(Decimal { sign: sign, digits: dt_payload(text, i + 3), exponent: 0, special: DecQuietNan })
+    var digits: [Int] = []
+    var frac = 0
+    var seen_point = false
+    var k = i
+    while k < n and not dt_is_exp(text, k)
+        let b = str.byte_at_or(text, k, 0)
+        if b == 46
+            seen_point = true
+        else
+            digits = list.push(digits, b - 48)
+            if seen_point
+                frac = frac + 1
+        k = k + 1
+    var exp = 0
+    if k < n
+        k = k + 1
+        var esign = 1
+        let sb = str.byte_at_or(text, k, 0)
+        if sb == 45
+            esign = -1
+        if sb == 43 or sb == 45
+            k = k + 1
+        // A text exponent is not bounded by the context — `to-number`
+        // is exact, and a context-less exponent is only bounded by the
+        // machine's integer.  Anything past a million million million
+        // is saturated there rather than allowed to wrap.
+        var ev = 0
+        while k < n
+            if ev > 100000000000000000
+                ev = 1000000000000000000
+            else
+                ev = ev * 10 + (str.byte_at_or(text, k, 0) - 48)
+            k = k + 1
+        exp = esign * ev
+    Ok(Decimal { sign: sign, digits: decnum.dn_trim(digits), exponent: exp - frac, special: DecFinite })
 
 // The number this text denotes, brought inside a context.
 //
@@ -71,7 +359,15 @@ pub fn parse(text: Str) -> Result<Decimal, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn parse_in(ctx: DecContext, text: Str) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.dectext.parse_in")
+    match parse(text)
+        Err(e) => Err(e)
+        Ok(d)  =>
+            if decnum.is_signaling_nan(d)
+                deccontext.dc_invalid(ctx, "to-number of a signalling NaN")
+            elif decnum.is_finite(d)
+                deccontext.dc_finalize(ctx, d.sign, d.digits, d.exponent, "to-number")
+            else
+                Ok(deccontext.exact(d))
 
 // The specification's to-scientific-string: the canonical text of this
 // number.
@@ -93,7 +389,10 @@ pub fn parse_in(ctx: DecContext, text: Str) -> Result<DecOutcome, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn to_sci_string(d: Decimal) -> Str
-    todo("decimal-nv.dectext.to_sci_string")
+    if decnum.is_finite(d)
+        dt_sci_finite(d)
+    else
+        dt_special_string(d)
 
 // The specification's to-engineering-string: the same number with the
 // exponent a multiple of three.
@@ -110,7 +409,10 @@ pub fn to_sci_string(d: Decimal) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn to_eng_string(d: Decimal) -> Str
-    todo("decimal-nv.dectext.to_eng_string")
+    if decnum.is_finite(d)
+        dt_eng_finite(d)
+    else
+        dt_special_string(d)
 
 // The number with no exponent, ever.
 //
@@ -129,7 +431,13 @@ pub fn to_eng_string(d: Decimal) -> Str
 //         Err(e) => println(e.message())
 // ```
 pub fn to_plain_string(d: Decimal) -> Str
-    todo("decimal-nv.dectext.to_plain_string")
+    if decnum.is_finite(d)
+        if decnum.dn_is_zero(d.digits) and d.exponent > 0
+            dt_sign_string(d.sign) + "0"
+        else
+            dt_sign_string(d.sign) + dt_plain(d.digits, d.exponent)
+    else
+        dt_special_string(d)
 
 // Whether this text is a numeric string the specification's grammar
 // accepts.
@@ -145,4 +453,4 @@ pub fn to_plain_string(d: Decimal) -> Str
 //     println("${dectext.is_numeric_string("-1.2E+3")}")   // true
 // ```
 pub fn is_numeric_string(text: Str) -> Bool
-    todo("decimal-nv.dectext.is_numeric_string")
+    dt_valid(text)

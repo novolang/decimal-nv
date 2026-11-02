@@ -1,0 +1,265 @@
+// decimal_edge_tests.nv — the one input the eight rounding modes
+// disagree about.
+//
+// The modes of the specification's rounding section answer the same
+// value for almost every input.  A value exactly halfway between two
+// representable ones is what they exist to disagree about, so a suite
+// that never rounds a tie has not asked the mode anything: 2.5 and
+// -2.5 go through all eight below, and so does the tie whose whole
+// coefficient is fractional, which is the boundary a digit count can
+// get wrong by one.
+//
+// Every expected value is the General Decimal Arithmetic
+// Specification's answer for that mode, cross-checked against an
+// independent implementation of the same specification before it was
+// written down here.
+//
+// Two code paths are walked, because the tie is settled twice in this
+// package: the shared rounding engine behind `decarith.quantize`, and
+// the one inside `decconv.to_int_rounded`, which counts the digits it
+// discards for itself.
+
+use std.test
+use decarith
+use deccontext
+use decconv
+use dectext
+use decnum
+
+fn parsed(text: Str) -> Decimal
+    match dectext.parse(text)
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+// One value quantized to a whole number under one rounding mode, as
+// the text the operation answered.
+fn at_mode(mode: DecRounding, text: Str) -> Str
+    let ctx = deccontext.with_rounding(deccontext.extended(), mode)
+    match decarith.quantize(ctx, parsed(text), parsed("1"))
+        Err(e) => "fault: ${e.message()}"
+        Ok(o)  => dectext.to_sci_string(o.value)
+
+// The same value through the conversion, which rounds on its own.
+fn int_at_mode(mode: DecRounding, text: Str) -> Str
+    let ctx = deccontext.with_rounding(deccontext.extended(), mode)
+    match decconv.to_int_rounded(ctx, parsed(text))
+        Err(e) => "fault: ${e.message()}"
+        Ok(n)  => "${n}"
+
+@test
+fn test_a_positive_tie_under_every_mode() [io]
+    test.case("2.5, quantized to a whole number, one mode at a time")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "2.5"), "3")
+    test.assert_eq_str(at_mode(DecRoundDown, "2.5"), "2")
+    test.assert_eq_str(at_mode(DecRoundFloor, "2.5"), "2")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "2.5"), "2")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "2.5"), "2")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "2.5"), "3")
+    test.assert_eq_str(at_mode(DecRoundUp, "2.5"), "3")
+    test.assert_eq_str(at_mode(DecRound05Up, "2.5"), "2")
+
+@test
+fn test_a_negative_tie_under_every_mode() [io]
+    // The same eight, mirrored: the two directional modes that follow
+    // the sign swap places, the halfway modes keep their rule in
+    // magnitude, and round-05-up is unchanged.
+    test.case("-2.5, quantized to a whole number, one mode at a time")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "-2.5"), "-2")
+    test.assert_eq_str(at_mode(DecRoundDown, "-2.5"), "-2")
+    test.assert_eq_str(at_mode(DecRoundFloor, "-2.5"), "-3")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "-2.5"), "-2")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "-2.5"), "-2")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "-2.5"), "-3")
+    test.assert_eq_str(at_mode(DecRoundUp, "-2.5"), "-3")
+    test.assert_eq_str(at_mode(DecRound05Up, "-2.5"), "-2")
+
+@test
+fn test_half_even_answers_the_even_neighbour() [io]
+    test.case("the tie goes to whichever side leaves the last kept digit even")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "3.5"), "4")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "2.5"), "2")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "4.5"), "4")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "-3.5"), "-4")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "-4.5"), "-4")
+
+    test.case("and it is the only mode whose answer moves with the neighbour")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "3.5"), "3")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "4.5"), "4")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "3.5"), "4")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "4.5"), "5")
+
+@test
+fn test_a_value_off_the_halfway_point_is_not_a_tie() [io]
+    test.case("2.6 is past the halfway point, so even half-down rounds it up")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "2.6"), "3")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "2.6"), "3")
+
+    test.case("2.4 falls short of it, so the halfway modes round it down")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "2.4"), "2")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "2.4"), "2")
+
+    test.case("and the directional modes never consult the halfway point")
+    test.assert_eq_str(at_mode(DecRoundDown, "2.9"), "2")
+    test.assert_eq_str(at_mode(DecRoundUp, "2.1"), "3")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "-2.1"), "-2")
+    test.assert_eq_str(at_mode(DecRoundFloor, "-2.1"), "-3")
+
+@test
+fn test_the_tie_whose_whole_coefficient_is_fractional() [io]
+    // 0.5 has one digit and one of them is thrown away, so the digit
+    // that decides the tie is the whole coefficient.  A count of the
+    // digits after it that starts at the wrong place reads the 5 twice
+    // and turns the tie into a certainty, which would take this value
+    // to 1 under half-even.
+    test.case("0.5, where nothing at all is kept before the discarded digit")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "0.5"), "1")
+    test.assert_eq_str(at_mode(DecRoundDown, "0.5"), "0")
+    test.assert_eq_str(at_mode(DecRoundFloor, "0.5"), "0")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "0.5"), "0")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "0.5"), "0")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "0.5"), "1")
+    test.assert_eq_str(at_mode(DecRoundUp, "0.5"), "1")
+    test.assert_eq_str(at_mode(DecRound05Up, "0.5"), "1")
+
+    test.case("and the same at a negative sign, where the zero keeps it")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "-0.5"), "-0")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "-0.5"), "-1")
+    test.assert_eq_str(at_mode(DecRoundFloor, "-0.5"), "-1")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "-0.5"), "-0")
+
+    test.case("a digit further down is below the halfway point for the halfway modes")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "0.05"), "0")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "0.05"), "0")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "0.05"), "0")
+    test.assert_eq_str(at_mode(DecRoundCeiling, "0.05"), "1")
+
+    test.case("and an already-integral value is the same under every mode")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "2"), "2")
+    test.assert_eq_str(at_mode(DecRoundUp, "2"), "2")
+    test.assert_eq_str(at_mode(DecRound05Up, "2"), "2")
+
+@test
+fn test_05up_moves_only_when_the_kept_digit_is_a_zero_or_a_five() [io]
+    test.case("5.5 keeps a 5, so the digit moves")
+    test.assert_eq_str(at_mode(DecRound05Up, "5.5"), "6")
+
+    test.case("0.5 keeps a 0, so it moves too")
+    test.assert_eq_str(at_mode(DecRound05Up, "0.5"), "1")
+
+    test.case("2.5 keeps a 2, so it does not")
+    test.assert_eq_str(at_mode(DecRound05Up, "2.5"), "2")
+
+    test.case("10.5 keeps a 0 in its last place, so it becomes 11")
+    test.assert_eq_str(at_mode(DecRound05Up, "10.5"), "11")
+
+    test.case("and this is the one mode a value far below the point still moves")
+    test.assert_eq_str(at_mode(DecRound05Up, "0.05"), "1")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "0.05"), "0")
+
+@test
+fn test_the_increment_that_carries_into_a_new_digit() [io]
+    test.case("99.5 rounds up to a hundred and the coefficient grows a place")
+    test.assert_eq_str(at_mode(DecRoundHalfEven, "99.5"), "100")
+    test.assert_eq_str(at_mode(DecRoundHalfUp, "99.5"), "100")
+    test.assert_eq_str(at_mode(DecRoundHalfDown, "99.5"), "99")
+
+    test.case("and the same at one place and at the conversion")
+    test.assert_eq_str(at_mode(DecRoundUp, "9.5"), "10")
+    test.assert_eq_str(int_at_mode(DecRoundHalfUp, "99.5"), "100")
+    test.assert_eq_str(int_at_mode(DecRoundHalfEven, "9.5"), "10")
+    test.assert_eq_str(int_at_mode(DecRound05Up, "9.5"), "9")
+
+@test
+fn test_the_conversion_rounds_the_tie_the_same_way() [io]
+    test.case("2.5 through to_int_rounded, one mode at a time")
+    test.assert_eq_str(int_at_mode(DecRoundCeiling, "2.5"), "3")
+    test.assert_eq_str(int_at_mode(DecRoundDown, "2.5"), "2")
+    test.assert_eq_str(int_at_mode(DecRoundFloor, "2.5"), "2")
+    test.assert_eq_str(int_at_mode(DecRoundHalfDown, "2.5"), "2")
+    test.assert_eq_str(int_at_mode(DecRoundHalfEven, "2.5"), "2")
+    test.assert_eq_str(int_at_mode(DecRoundHalfUp, "2.5"), "3")
+    test.assert_eq_str(int_at_mode(DecRoundUp, "2.5"), "3")
+    test.assert_eq_str(int_at_mode(DecRound05Up, "2.5"), "2")
+
+    test.case("-2.5 through to_int_rounded, one mode at a time")
+    test.assert_eq_str(int_at_mode(DecRoundCeiling, "-2.5"), "-2")
+    test.assert_eq_str(int_at_mode(DecRoundDown, "-2.5"), "-2")
+    test.assert_eq_str(int_at_mode(DecRoundFloor, "-2.5"), "-3")
+    test.assert_eq_str(int_at_mode(DecRoundHalfDown, "-2.5"), "-2")
+    test.assert_eq_str(int_at_mode(DecRoundHalfEven, "-2.5"), "-2")
+    test.assert_eq_str(int_at_mode(DecRoundHalfUp, "-2.5"), "-3")
+    test.assert_eq_str(int_at_mode(DecRoundUp, "-2.5"), "-3")
+    test.assert_eq_str(int_at_mode(DecRound05Up, "-2.5"), "-2")
+
+    test.case("the shortest coefficient, and the sign a zero cannot keep")
+    test.assert_eq_str(int_at_mode(DecRoundHalfEven, "0.5"), "0")
+    test.assert_eq_str(int_at_mode(DecRoundHalfUp, "0.5"), "1")
+    test.assert_eq_str(int_at_mode(DecRoundHalfEven, "-0.5"), "0")
+    test.assert_eq_str(int_at_mode(DecRoundFloor, "-0.5"), "-1")
+
+@test
+fn test_a_tie_raises_the_same_two_flags_whichever_way_it_goes() [io]
+    // The flags are the point of the design.  A mode that sends the tie
+    // down and a mode that sends it up both threw the same half away,
+    // and both have to say so — otherwise the two answers a caller can
+    // get for one input would look equally exact.
+    let even = deccontext.with_rounding(deccontext.extended(), DecRoundHalfEven)
+    test.case("round-half-even on 2.5 answers 2 and flags the loss")
+    match decarith.quantize(even, parsed("2.5"), parsed("1"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "2")
+            test.assert(o.flags.inexact)
+            test.assert(o.flags.rounded)
+
+    test.case("round-half-up answers 3 and flags exactly the same two")
+    let up = deccontext.with_rounding(deccontext.extended(), DecRoundHalfUp)
+    match decarith.quantize(up, parsed("2.5"), parsed("1"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "3")
+            test.assert(o.flags.inexact)
+            test.assert(o.flags.rounded)
+
+    test.case("round-05-up sends it down and still flags it")
+    let five = deccontext.with_rounding(deccontext.extended(), DecRound05Up)
+    match decarith.quantize(five, parsed("2.5"), parsed("1"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.inexact and o.flags.rounded)
+
+    test.case("the integral forms are where a caller chooses whether to hear it")
+    match decarith.round_to_integral_value(even, parsed("2.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  =>
+            test.assert_eq_str(dectext.to_sci_string(o.value), "2")
+            test.assert(not o.flags.inexact)
+    match decarith.round_to_integral_exact(even, parsed("2.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert(o.flags.inexact and o.flags.rounded)
+
+    test.case("and the conversion, which has no outcome to carry them, refuses instead")
+    // `to_int_rounded` answers an `Int`, and an `Int` has nowhere to
+    // put a flag — so under a context that traps inexact, `money(2)`,
+    // the loss is the `Err` arm and the same call under `extended` is
+    // the value.  `basic()` is not that context: it traps clamped,
+    // division-by-zero, invalid-operation, overflow and underflow, and
+    // rounds half-up, so it converts this tie to 3.
+    match decconv.to_int_rounded(deccontext.money(2), parsed("2.5"))
+        Ok(n)  => test.fail("money(2) traps inexact; 2.5 must not convert to ${n} silently")
+        Err(e) => test.assert(str.contains(e.message(), "inexact"))
+
+    test.case("while a value with nothing to lose converts under the same context")
+    match decconv.to_int_rounded(deccontext.money(2), parsed("2"))
+        Err(e) => test.fail(e.message())
+        Ok(n)  => test.assert(n == 2)
+
+    test.case("and the integral pair is the choice a caller has there")
+    // `money(2)` rounds half-up, so the value is 3: the integral form
+    // that raises nothing is admitted under the trap and the exact
+    // form is refused.
+    match decarith.round_to_integral_value(deccontext.money(2), parsed("2.5"))
+        Err(e) => test.fail(e.message())
+        Ok(o)  => test.assert_eq_str(dectext.to_sci_string(o.value), "3")
+    match decarith.round_to_integral_exact(deccontext.money(2), parsed("2.5"))
+        Ok(o)  => test.fail("money(2) traps inexact, so the exact form must refuse")
+        Err(e) => test.assert(str.contains(e.message(), "inexact"))

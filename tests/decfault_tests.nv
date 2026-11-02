@@ -1,7 +1,6 @@
 // decfault_tests.nv — a fault says what fired and prints both sides.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.DecFault.message`.  The suite asserts the one rule the
+// The suite asserts the one rule the
 // `Error` implementation has to follow: the message names the
 // specification's own word for the condition, and carries the numbers
 // that made it fire, so a reader does not have to go back to the

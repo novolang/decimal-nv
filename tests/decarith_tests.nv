@@ -1,9 +1,6 @@
 // decarith_tests.nv — the arithmetic, and the two facts a binary float
 // gets wrong.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.decarith.<fn>`.
-//
 // The reference values are the General Decimal Arithmetic
 // Specification's worked examples, section by section, plus the
 // three that motivate the package: `0.1 + 0.2` is `0.3`, `1.10 *

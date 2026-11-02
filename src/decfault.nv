@@ -100,7 +100,27 @@ impl Error for DecFault
     // "overflow", "invalid operation", "inexact" — so a reader can
     // look it up, and it prints both sides of every comparison so the
     // reader does not have to.
-    //
-    // Panics with `not implemented` until the bodies land.
     fn message(self) -> Str
-        todo("decimal-nv.DecFault.message")
+        match self
+            DecBadSyntax(input)                             =>
+                "not a numeric string: ${input}"
+            DecDivisionByZero(what)                         =>
+                "division by zero: ${what}"
+            DecInvalidOperation(what)                       =>
+                "invalid operation: ${what}"
+            DecOverflow(adjusted_exponent, emax)            =>
+                "overflow: adjusted exponent ${adjusted_exponent} is above emax ${emax}"
+            DecUnderflow(adjusted_exponent, emin)           =>
+                "underflow: adjusted exponent ${adjusted_exponent} is below emin ${emin}"
+            DecInexact(what)                                =>
+                "inexact: ${what}"
+            DecRounded(digits_discarded)                    =>
+                "rounded: ${digits_discarded} digits discarded"
+            DecClamped(from_exponent, to_exponent)          =>
+                "clamped: exponent ${from_exponent} brought to ${to_exponent}"
+            DecQuantizeImpossible(digits_needed, precision) =>
+                "quantize impossible: ${digits_needed} digits needed, precision keeps ${precision}"
+            DecNotConvertible(what)                         =>
+                "not convertible: ${what}"
+            DecContextInvalid(field)                        =>
+                "invalid context: ${field} is not usable"

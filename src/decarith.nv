@@ -31,6 +31,541 @@
 // with the target exponent written as a number instead of taken from
 // another number.
 
+use decnum
+use deccontext
+use decfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// Every call into `decnum` and `deccontext` below is written with the
+// module name in front: the bare spelling of a cross-module call builds
+// and answers the right value but strands the call's heap result under
+// `novo test` — every verdict green and `the run leaked` on the way
+// out.  The qualified spelling is the specification's own as well.
+
+// The exclusive or of two signs: the sign of a product or a quotient.
+fn da_xor(a: Int, b: Int) -> Int
+    if a == b
+        0
+    else
+        1
+
+// `n` modulo two, in 0 or 1, for a possibly negative `n`.
+fn da_mod_two(n: Int) -> Int
+    (n % 2 + 2) % 2
+
+// The floor of `n` divided by two.  `/` truncates toward zero, which
+// would put the ideal exponent of the square root of 9E-3 at -1 rather
+// than -2.
+fn da_floor_two(n: Int) -> Int
+    if n >= 0
+        n / 2
+    else
+        0 - (0 - n + 1) / 2
+
+// A coefficient of `n` nines, which is the largest coefficient of that
+// many digits.
+fn da_nines(n: Int) -> [Int]
+    var out: [Int] = []
+    var i = 0
+    while i < n
+        out = list.push(out, 9)
+        i = i + 1
+    out
+
+// Whether a coefficient is odd, read from its last digit: the whole
+// coefficient does not have to fit in an `Int` to be tested for parity.
+fn da_last_is_odd(digits: [Int]) -> Bool
+    if list.len(digits) == 0
+        return false
+    da_mod_two(digits[list.len(digits) - 1]) == 1
+
+// The sign a power takes: negative only for an odd exponent and a
+// negative base, which is the specification's rule.
+fn da_power_sign(sign: Int, exponent: Int) -> Int
+    if sign == 1 and da_mod_two(exponent) == 1
+        1
+    else
+        0
+
+// The two coefficients written at their common exponent: the smaller of
+// the two exponents.
+//
+// This is the alignment every additive operation starts with.  A sum
+// carries the scale of the operand with the smaller exponent — `1 +
+// 0.00` is `1.00` — so the alignment is not an implementation detail
+// but the reason the scale survives addition.
+fn da_align(ca: [Int], ea: Int, cb: [Int], eb: Int) -> ([Int], [Int], Int)
+    var e = ea
+    if eb < e
+        e = eb
+    (decnum.dn_shift(ca, ea - e), decnum.dn_shift(cb, eb - e), e)
+
+// The sum of two aligned coefficients with their signs, which is the
+// difference as well once one sign has been flipped.
+//
+// A zero result takes the sign the operands agree on; when they
+// disagree it is `0`, except that round-floor, which rounds toward
+// negative infinity, gives `-0` — `-0` is below `+0` in that mode's
+// arithmetic, and a caller comparing the result against zero must not
+// be told they are the same sign.
+fn da_signed_sum(ctx: DecContext, sign_a: Int, ca: [Int], sign_b: Int, cb: [Int], e: Int,
+                 op: Str) -> Result<DecOutcome, DecFault>
+    if sign_a == sign_b
+        return deccontext.dc_finalize(ctx, sign_a, decnum.dn_add(ca, cb), e, op)
+    let order = decnum.dn_cmp(ca, cb)
+    if order > 0
+        return deccontext.dc_finalize(ctx, sign_a, decnum.dn_sub(ca, cb), e, op)
+    if order < 0
+        return deccontext.dc_finalize(ctx, sign_b, decnum.dn_sub(cb, ca), e, op)
+    var zero_sign = 0
+    if ctx.rounding == DecRoundFloor
+        zero_sign = 1
+    deccontext.dc_finalize(ctx, zero_sign, [0], e, op)
+
+// Infinity arithmetic, where the only question is whether two
+// infinities disagree — `Infinity + -Infinity` has no value.  A single
+// infinity is the answer itself, with its own sign, which is why this
+// is called only when both operands are infinite.
+fn da_add_infinity(ctx: DecContext, sign_a: Int, sign_b: Int,
+                   op: Str) -> Result<DecOutcome, DecFault>
+    if sign_a != sign_b
+        return deccontext.dc_invalid(ctx, "${op} of infinities with opposite signs")
+    Ok(deccontext.exact(decnum.infinity(sign_a)))
+
+// Division by zero, which is the one condition that is not a rounding
+// condition and so has no row in the engine's trap table.
+fn da_divide_by_zero(ctx: DecContext, sign: Int, what: Str) -> Result<DecOutcome, DecFault>
+    if ctx.traps.division_by_zero
+        return Err(DecDivisionByZero(what))
+    var flags = deccontext.no_flags()
+    flags = deccontext.flag_named(flags, "division_by_zero") ?? flags
+    Ok(DecOutcome { value: decnum.infinity(sign), flags: flags })
+
+// A finite zero with this sign and exponent, which is the answer to
+// several operations at once and is spelled once for that reason.
+fn da_zero(sign: Int, exponent: Int) -> Decimal
+    Decimal { sign: sign, digits: [0], exponent: exponent, special: DecFinite }
+
+// How many digits the rounding engine will throw away for this
+// coefficient and exponent — the same count `dc_finalize` works out
+// from the precision and Etiny, kept in one place here because a
+// quotient that is truncated before it is handed over has to know
+// where the engine will cut.
+fn da_discard_count(ctx: DecContext, coef: [Int], exponent: Int) -> Int
+    var d = list.len(coef) - ctx.precision
+    if d < 0
+        d = 0
+    let etiny = ctx.emin - ctx.precision + 1
+    if etiny - exponent > d
+        d = etiny - exponent
+    d
+
+// Whether the digits about to be thrown away are exactly a half.
+//
+// A quotient and a square root are computed by truncation, and a
+// truncated value that ends in `5000…` looks like an exact tie when
+// the true value is a hair above it.  That is the one case where the
+// two differ, and it is what the caller repairs by appending a 1.
+fn da_tail_is_half(coef: [Int], discarded: Int) -> Bool
+    let n = list.len(coef)
+    if discarded <= 0 or discarded > n
+        return false
+    let cut = n - discarded
+    if coef[cut] != 5
+        return false
+    var i = cut + 1
+    while i < n
+        if coef[i] != 0
+            return false
+        i = i + 1
+    true
+
+// The quotient `na / nb` as a coefficient of at least `want` digits,
+// the shift it was computed at, and whether the division came out even.
+//
+// The value of the result is `q * 10^-shift`, and the remainder is what
+// tells an exact quotient from a truncated one.
+fn da_quotient(na: [Int], nb: [Int], want: Int) -> ([Int], Int, Bool)
+    var s = want + list.len(nb) - list.len(na)
+    if s < 0
+        s = 0
+    let (q, r) = decnum.dn_divmod(decnum.dn_shift(na, s), nb)
+    (q, s, decnum.dn_is_zero(r))
+
+// The exact quotient's coefficient and exponent.
+//
+// The specification's rule for an exact division: the coefficient and
+// exponent that give the right value with the exponent closest to the
+// IDEAL exponent — the dividend's exponent less the divisor's.  So
+// `1 / 8` is `0.125` rather than `125E-3` at one scale and `1E-3` at
+// another, and `1000 / 100` is `10` rather than `1E+1`.
+fn da_exact_result(q: [Int], exp_q: Int, ideal: Int) -> ([Int], Int)
+    let stripped = decnum.dn_strip_trailing(q)
+    let longest = exp_q + list.len(q) - list.len(stripped)
+    var e = longest
+    if ideal < e
+        e = ideal
+    (decnum.dn_shift(stripped, longest - e), e)
+
+// A division of two coefficients, from the exact quotient to the
+// rounded answer.  `divide` and a negative `power_int` are the same
+// arithmetic on different operands, so they are the same function.
+fn da_divide_parts(ctx: DecContext, sign: Int, na: [Int], ea: Int, nb: [Int], eb: Int,
+                   op: Str) -> Result<DecOutcome, DecFault>
+    let (q, s, exact) = da_quotient(na, nb, ctx.precision + 2)
+    let ideal = ea - eb
+    if exact
+        let (coef, e) = da_exact_result(q, ideal - s, ideal)
+        return deccontext.dc_finalize(ctx, sign, coef, e, op)
+    var coef = q[:]
+    var e = ideal - s
+    if da_tail_is_half(coef, da_discard_count(ctx, coef, e))
+        coef = decnum.dn_add_small(decnum.dn_shift(coef, 1), 1)
+        e = e - 1
+    deccontext.dc_finalize(ctx, sign, coef, e, op)
+
+// The integer square root of a coefficient, by the digit-pair method:
+// each pair of digits of the operand yields one digit of the root, and
+// the root is the largest integer whose square is at most the operand.
+fn da_isqrt(digits: [Int]) -> [Int]
+    let n = list.len(digits)
+    let odd = n % 2
+    var rem: [Int] = [0]
+    var root: [Int] = [0]
+    for g in 0..(n + odd) / 2
+        // an odd-length coefficient leaves a single digit over at the
+        // front, and that digit is a group of one — not a seed for the
+        // first pair, which would make the first root digit nine
+        // whenever the leading digit is
+        let at = 2 * g - odd
+        var group = digits[0]
+        if at >= 0
+            group = digits[at] * 10 + digits[at + 1]
+        rem = decnum.dn_add_small(decnum.dn_shift(rem, 2), group)
+        let doubled = decnum.dn_shift(decnum.dn_mul_small(root, 2), 1)
+        var d = 9
+        var sub = decnum.dn_mul_small(decnum.dn_add_small(doubled, d), d)
+        while d > 0 and decnum.dn_cmp(sub, rem) > 0
+            d = d - 1
+            sub = decnum.dn_mul_small(decnum.dn_add_small(doubled, d), d)
+        rem = decnum.dn_sub(rem, sub)
+        root = decnum.dn_add_small(decnum.dn_shift(root, 1), d)
+    decnum.dn_trim(root)
+
+// The square root of a finite non-negative number, correctly rounded.
+//
+// The coefficient is scaled so that its root has two digits more than
+// the context keeps — enough for the last kept digit to be decided by
+// the digits that follow it — and the root is taken of that.  A root
+// that does not come out even is strictly between the truncated digits
+// and the next value, which is the same half-tie situation a truncated
+// quotient has.
+fn da_sqrt_finite(ctx: DecContext, sign: Int, digits: [Int],
+                  exponent: Int) -> Result<DecOutcome, DecFault>
+    if decnum.dn_is_zero(digits)
+        return Ok(deccontext.exact(da_zero(sign, exponent)))
+    var k = 2 * ctx.precision + 4 - list.len(digits)
+    if k < 0
+        k = 0
+    // k must have the same parity as the exponent, or halving it would
+    // not land on an integer
+    if da_mod_two(k) != da_mod_two(exponent)
+        k = k + 1
+    let scaled = decnum.dn_shift(digits, k)
+    let root = da_isqrt(scaled)
+    let e = (exponent - k) / 2
+    if decnum.dn_cmp(decnum.dn_mul(root, root), scaled) == 0
+        // An exact root takes the ideal exponent — the operand's,
+        // halved — so the square root of 9 is 3 and not 3.00000000.
+        let (coef, exact_e) = da_exact_result(root, e, da_floor_two(exponent))
+        return deccontext.dc_finalize(ctx, 0, coef, exact_e, "sqrt")
+    var coef = root[:]
+    var ee = e
+    if da_tail_is_half(coef, da_discard_count(ctx, coef, ee))
+        coef = decnum.dn_add_small(decnum.dn_shift(coef, 1), 1)
+        ee = ee - 1
+    deccontext.dc_finalize(ctx, 0, coef, ee, "sqrt")
+
+// One number brought to a fixed exponent: quantize, rescale and the two
+// round-to-integral forms, which differ only in whether the two
+// rounding conditions are recorded and in whether a coefficient that
+// will not fit is a fault.
+fn da_quantize_at(ctx: DecContext, sign: Int, digits: [Int], exponent: Int, target: Int, op: Str,
+                  flagged: Bool) -> Result<DecOutcome, DecFault>
+    let coef = decnum.dn_trim(digits)
+    if decnum.dn_is_zero(coef)
+        return Ok(deccontext.exact(da_zero(sign, target)))
+    var c = coef[:]
+    var discarded = 0
+    var flags = deccontext.no_flags()
+    if target <= exponent
+        c = decnum.dn_shift(coef, exponent - target)
+    else
+        let k = target - exponent
+        let n = list.len(coef)
+        discarded = k
+        var cut = n - k
+        if cut < 0
+            cut = 0
+        var first = 0
+        var rest_nonzero = false
+        var start = 0
+        if k <= n
+            first = coef[cut]
+            start = cut + 1
+        for i in start..n
+            if coef[i] != 0
+                rest_nonzero = true
+        var last_kept = 0
+        if cut > 0
+            last_kept = coef[cut - 1]
+        var kept = list.slice(coef, 0, cut)
+        if deccontext.dc_rounds_up(ctx.rounding, sign, first, rest_nonzero, last_kept)
+            kept = decnum.dn_add_small(kept, 1)
+        c = decnum.dn_trim(kept)
+        if flagged
+            if first != 0 or rest_nonzero
+                flags = deccontext.flag_named(flags, "inexact") ?? flags
+            flags = deccontext.flag_named(flags, "rounded") ?? flags
+    // a coefficient that will not fit is a fault and not a rounding,
+    // which is what makes the result's exponent always the target
+    if list.len(c) > ctx.precision
+        return Err(DecQuantizeImpossible(list.len(c), ctx.precision))
+    deccontext.dc_check_traps(ctx, DecOutcome { value: Decimal { sign: sign, digits: c, exponent: target, special: DecFinite },
+        flags: flags },
+    op, target + list.len(c) - 1, discarded, exponent, target)
+
+// The integer quotient and the residue of two finite numbers with a
+// non-zero divisor, at the exponent the two share.
+fn da_int_divmod(a: Decimal, b: Decimal) -> ([Int], [Int], Int)
+    let (ca, cb, e) = da_align(a.digits, a.exponent, b.digits, b.exponent)
+    let (q, r) = decnum.dn_divmod(ca, cb)
+    (q, r, e)
+
+// The residue of x after the integer NEAREST x/y, which is the
+// specification's remainder-near.
+//
+// The magnitude decides: `q` is the truncated quotient and `r` the
+// residue it leaves, and the nearest quotient is `q` or `q + 1`
+// depending on whether twice the residue passes the divisor — with a
+// tie going to the even quotient.  `crossed` says the quotient was
+// bumped, which is what tells the caller the residue took the opposite
+// sign from the dividend.
+fn da_int_divmod_near(a: Decimal, b: Decimal) -> ([Int], [Int], Int, Bool)
+    let (q, r, e) = da_int_divmod(a, b)
+    if decnum.dn_is_zero(r)
+        return (q, r, e, false)
+    let cb = decnum.dn_shift(b.digits, b.exponent - e)
+    let order = decnum.dn_cmp(decnum.dn_add(r, r), cb)
+    var bump = false
+    if order > 0
+        bump = true
+    elif order == 0
+        bump = da_last_is_odd(q)
+    if bump
+        (decnum.dn_add_small(q, 1), decnum.dn_sub(cb, r), e, true)
+    else
+        (q, r, e, false)
+
+// An exponent sum that saturates rather than wrapping.  An exponent
+// past this is many orders of magnitude outside every context this
+// package builds, and a saturated one still compares against `emax`
+// correctly, which is all the rounding engine asks of it.
+fn da_sat_add(a: Int, b: Int) -> Int
+    let limit = 1000000000000000000
+    if a > limit or b > limit
+        return limit
+    if a < 0 - limit or b < 0 - limit
+        return 0 - limit
+    let s = a + b
+    if s > limit
+        return limit
+    if s < 0 - limit
+        return 0 - limit
+    s
+
+// A coefficient raised to a positive integer power, with the exponent
+// it belongs at.
+//
+// Repeated squaring, and the product is kept exact while it is at most
+// `cap` digits long.  Past that the tail — zeros, or noise below the
+// context's last kept digit — is dropped, keeping the relative error
+// far below one unit in the last place of any context the cap was
+// chosen for.  The specification allows an inexact power to be a few
+// unit-in-last-place out, and an exact power is never truncated,
+// because a result with more digits than the context keeps is not
+// exact there.
+fn da_power_value(coef: [Int], e0: Int, n: Int, cap: Int) -> ([Int], Int)
+    var result: [Int] = [1]
+    var re = 0
+    // a copy: a `var` binding cannot be made from a `let` list (E2038)
+    var b = coef[:]
+    var be = e0
+    var m = n
+    while m > 0
+        if m % 2 == 1
+            result = decnum.dn_mul(result, b)
+            re = da_sat_add(re, be)
+            if list.len(result) > cap
+                re = da_sat_add(re, list.len(result) - cap)
+                result = list.slice(result, 0, cap)
+        m = m / 2
+        if m > 0
+            b = decnum.dn_mul(b, b)
+            be = da_sat_add(be, be)
+            if list.len(b) > cap
+                be = da_sat_add(be, list.len(b) - cap)
+                b = list.slice(b, 0, cap)
+    (decnum.dn_trim(result), re)
+
+// A finite operand brought to the context quietly: the same rounding
+// the engine would do, with the conditions not reported.  `next_plus`
+// and `next_minus` are defined on the representable numbers of the
+// context, so the operand is brought into that set before it is
+// stepped, and neither raises a flag.
+fn da_to_context(ctx: DecContext, sign: Int, digits: [Int], exponent: Int) -> (Int, [Int], Int)
+    let quiet = deccontext.trapping(ctx, deccontext.no_flags())
+    match deccontext.dc_finalize(quiet, sign, digits, exponent, "step")
+        Ok(o)  => (o.value.sign, o.value.digits[:], o.value.exponent)
+        Err(_) => (sign, decnum.dn_trim(digits), exponent)
+
+// The neighbour of a finite number: one unit in the last place of the
+// number written the long way, toward positive infinity (`up`) or
+// negative infinity.
+//
+// "The long way" matters.  The representable numbers include every
+// coefficient the context keeps at every representable exponent, so in
+// a nine-digit context 2 is 2.00000000 and the number above it is
+// 2.00000001, not 3.  The operand is therefore first written with the
+// smallest exponent it can carry, which is what makes the step one
+// unit in the last place.
+//
+// A zero has no last place and steps to the smallest subnormal, with
+// the sign that direction implies; a number at the top of the exponent
+// range steps to its infinity; and a step that leaves the coefficient
+// below Etiny becomes a zero at Etiny.
+//
+// The two directions are not the same step, and the asymmetry is real:
+// the numbers above 1 are 1.00000000 and then 1.00000001, but the
+// number below 1 is 0.999999999 — one exponent finer, because the
+// coefficient 1000000000 at that exponent is one digit too many.  So a
+// step down whose coefficient would lose a digit, at an exponent that
+// can go one finer, is taken one exponent finer instead.
+fn da_next(ctx: DecContext, sign: Int, digits: [Int], exponent: Int,
+           up: Bool) -> Result<DecOutcome, DecFault>
+    let etiny = ctx.emin - ctx.precision + 1
+    let (s0, d0, e0) = da_to_context(ctx, sign, digits, exponent)
+    if decnum.dn_is_zero(d0)
+        if up
+            return Ok(deccontext.exact(Decimal { sign: 0, digits: [1], exponent: etiny, special: DecFinite }))
+        return Ok(deccontext.exact(Decimal { sign: 1, digits: [1], exponent: etiny, special: DecFinite }))
+    let adjusted = e0 + list.len(d0) - 1
+    var e = adjusted - ctx.precision + 1
+    if e < etiny
+        e = etiny
+    let coef = decnum.dn_shift(d0, e0 - e)
+    // toward zero means subtracting for a positive number and adding
+    // for a negative one; toward the infinity that is not zero is the
+    // other way round
+    let toward_zero = up and s0 == 1 or not up and s0 == 0
+    if toward_zero
+        let lower = decnum.dn_sub_small(coef, 1)
+        if decnum.dn_is_zero(lower)
+            return Ok(deccontext.exact(da_zero(s0, etiny)))
+        if e > etiny and list.len(lower) < list.len(coef)
+            // the coefficient was a one followed by zeros: the value
+            // below it is the all-nines coefficient one exponent finer
+            return Ok(deccontext.exact(Decimal { sign: s0,
+                digits: da_nines(ctx.precision),
+                exponent: e - 1,
+                special: DecFinite }))
+        return Ok(deccontext.exact(Decimal { sign: s0, digits: decnum.dn_trim(lower), exponent: e, special: DecFinite }))
+    var bumped = decnum.dn_add_small(coef, 1)
+    var e2 = e
+    if list.len(bumped) > ctx.precision
+        // the increment carried into a new digit: 999 becomes 1000,
+        // which is 100 at one higher exponent
+        bumped = list.slice(bumped, 0, ctx.precision)
+        e2 = e2 + 1
+    if e2 + list.len(decnum.dn_trim(bumped)) - 1 > ctx.emax
+        // past the largest finite number the direction of travel
+        // continues into the infinity
+        if s0 == 1
+            return Ok(deccontext.exact(decnum.infinity(1)))
+        return Ok(deccontext.exact(decnum.infinity(0)))
+    Ok(deccontext.exact(Decimal { sign: s0, digits: decnum.dn_trim(bumped), exponent: e2, special: DecFinite }))
+
+// The shared body of the two `next_` forms: the specials first, and
+// then one step in the direction asked for.
+fn da_next_operand(ctx: DecContext, d: Decimal, up: Bool, op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, op)
+    if decnum.is_infinite(d)
+        if up
+            if d.sign == 1
+                // the neighbour below -Infinity is the largest finite
+                // negative number
+                return Ok(deccontext.exact(deccontext.dc_largest(ctx, 1)))
+            return Ok(deccontext.exact(decnum.infinity(0)))
+        if d.sign == 0
+            return Ok(deccontext.exact(deccontext.dc_largest(ctx, 0)))
+        return Ok(deccontext.exact(decnum.infinity(1)))
+    da_next(ctx, d.sign, d.digits, d.exponent, up)
+
+// The two round-to-integral forms, which are the same rounding with the
+// rounding conditions reported or not.
+fn da_round_integral(ctx: DecContext, d: Decimal, flagged: Bool) -> Result<DecOutcome, DecFault>
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "round-to-integral")
+    if not decnum.is_finite(d)
+        return Ok(deccontext.exact(d))
+    if d.exponent >= 0
+        return Ok(deccontext.exact(d))
+    da_quantize_at(ctx, d.sign, d.digits, d.exponent, 0, "round-to-integral", flagged)
+
+// The integer quotient and residue engine behind `remainder` and
+// `remainder_near`.
+//
+// Both are the same division with the quotient taken one way or the
+// other, and both fail wherever `divide_integer` fails, which is what
+// the specification means by "the same conditions".  The residue
+// carries the dividend's sign; where the nearest quotient was rounded
+// away from truncation the residue has crossed the divisor and its
+// sign is the dividend's opposite.
+// The tail both remainders share: the size check the specification
+// makes, the sign of the residue, and one rounding to the context.
+fn da_remainder_out(ctx: DecContext, dividend_sign: Int, q: [Int], r: [Int], e: Int, crossed: Bool,
+                    op: Str) -> Result<DecOutcome, DecFault>
+    let digits = decnum.dn_trim(q)
+    if list.len(digits) > ctx.precision
+        return deccontext.dc_invalid(ctx, "${op} needs ${list.len(digits)} digits and the context keeps ${ctx.precision}")
+    var sign = dividend_sign
+    if crossed
+        sign = da_xor(dividend_sign, 1)
+    deccontext.dc_finalize(ctx, sign, r, e, op)
+
+fn da_remainder(ctx: DecContext, left: Decimal, right: Decimal, near: Bool,
+                op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, op)
+    if decnum.is_infinite(left)
+        return deccontext.dc_invalid(ctx, "${op} of an infinity")
+    if decnum.is_infinite(right)
+        return Ok(deccontext.exact(Decimal { sign: left.sign,
+            digits: list.clone(left.digits),
+            exponent: left.exponent,
+            special: DecFinite }))
+    if decnum.dn_is_zero(right.digits)
+        return deccontext.dc_invalid(ctx, "${op} by zero")
+    if near
+        let (q, r, e, crossed) = da_int_divmod_near(left, right)
+        return da_remainder_out(ctx, left.sign, q, r, e, crossed, op)
+    let (q, r, e) = da_int_divmod(left, right)
+    da_remainder_out(ctx, left.sign, q, r, e, false, op)
+
+// ── the operations ───────────────────────────────────────────────────
+
 // The sum, rounded to the context.
 //
 // Exact when the sum fits in the context's precision, which for two
@@ -51,7 +586,16 @@
 //                 Err(e) => println(e.message())
 // ```
 pub fn add(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.add")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "add")
+    if decnum.is_infinite(left) or decnum.is_infinite(right)
+        if decnum.is_infinite(left) and decnum.is_infinite(right)
+            return da_add_infinity(ctx, left.sign, right.sign, "add")
+        if decnum.is_infinite(left)
+            return Ok(deccontext.exact(decnum.infinity(left.sign)))
+        return Ok(deccontext.exact(decnum.infinity(right.sign)))
+    let (ca, cb, e) = da_align(left.digits, left.exponent, right.digits, right.exponent)
+    da_signed_sum(ctx, left.sign, ca, right.sign, cb, e, "add")
 
 // The difference, rounded to the context.
 //
@@ -70,7 +614,17 @@ pub fn add(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome,
 //         Err(e) => println(e.message())
 // ```
 pub fn subtract(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.subtract")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "subtract")
+    let flipped = copy_negate(right)
+    if decnum.is_infinite(left) or decnum.is_infinite(flipped)
+        if decnum.is_infinite(left) and decnum.is_infinite(flipped)
+            return da_add_infinity(ctx, left.sign, flipped.sign, "subtract")
+        if decnum.is_infinite(left)
+            return Ok(deccontext.exact(decnum.infinity(left.sign)))
+        return Ok(deccontext.exact(decnum.infinity(flipped.sign)))
+    let (ca, cb, e) = da_align(left.digits, left.exponent, flipped.digits, flipped.exponent)
+    da_signed_sum(ctx, left.sign, ca, flipped.sign, cb, e, "subtract")
 
 // The product, rounded to the context.
 //
@@ -94,7 +648,20 @@ pub fn subtract(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOut
 //                 Err(e) => println(e.message())
 // ```
 pub fn multiply(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.multiply")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "multiply")
+    let sign = da_xor(left.sign, right.sign)
+    if decnum.is_infinite(left) or decnum.is_infinite(right)
+        if decnum.is_infinite(left) and decnum.is_finite(right) and decnum.dn_is_zero(right.digits)
+            return deccontext.dc_invalid(ctx, "multiply of an infinity by a zero")
+        if decnum.is_infinite(right) and decnum.is_finite(left) and decnum.dn_is_zero(left.digits)
+            return deccontext.dc_invalid(ctx, "multiply of an infinity by a zero")
+        return Ok(deccontext.exact(decnum.infinity(sign)))
+    deccontext.dc_finalize(ctx,
+        sign,
+        decnum.dn_mul(left.digits, right.digits),
+        left.exponent + right.exponent,
+        "multiply")
 
 // The quotient, rounded to the context.
 //
@@ -118,7 +685,20 @@ pub fn multiply(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOut
 //                 Err(e) => println(e.message())
 // ```
 pub fn divide(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.divide")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "divide")
+    let sign = da_xor(left.sign, right.sign)
+    if decnum.is_infinite(left)
+        if decnum.is_infinite(right)
+            return deccontext.dc_invalid(ctx, "divide of two infinities")
+        return Ok(deccontext.exact(decnum.infinity(sign)))
+    if decnum.is_infinite(right)
+        return Ok(deccontext.exact(da_zero(sign, 0)))
+    if decnum.dn_is_zero(right.digits)
+        if decnum.dn_is_zero(left.digits)
+            return deccontext.dc_invalid(ctx, "0 / 0")
+        return da_divide_by_zero(ctx, sign, "divide")
+    da_divide_parts(ctx, sign, left.digits, left.exponent, right.digits, right.exponent, "divide")
 
 // The integer part of the quotient, truncated toward zero.
 //
@@ -146,7 +726,25 @@ pub fn divide(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutco
 // ```
 pub fn divide_integer(ctx: DecContext, left: Decimal,
                       right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.divide_integer")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "divide-integer")
+    let sign = da_xor(left.sign, right.sign)
+    if decnum.is_infinite(left)
+        if decnum.is_infinite(right)
+            return deccontext.dc_invalid(ctx, "divide-integer of two infinities")
+        return Ok(deccontext.exact(decnum.infinity(sign)))
+    if decnum.is_infinite(right)
+        return Ok(deccontext.exact(da_zero(sign, 0)))
+    if decnum.dn_is_zero(right.digits)
+        if decnum.dn_is_zero(left.digits)
+            return deccontext.dc_invalid(ctx, "0 / 0")
+        return da_divide_by_zero(ctx, sign, "divide-integer")
+    let (q, r, e) = da_int_divmod(left, right)
+    let digits = decnum.dn_trim(q)
+    if list.len(digits) > ctx.precision
+        return deccontext.dc_invalid(ctx,
+            "divide-integer needs ${list.len(digits)} digits and the context keeps ${ctx.precision}")
+    Ok(deccontext.exact(Decimal { sign: sign, digits: digits, exponent: 0, special: DecFinite }))
 
 // The remainder after `divide_integer`.
 //
@@ -171,7 +769,7 @@ pub fn divide_integer(ctx: DecContext, left: Decimal,
 //                         Err(e) => println(e.message())
 // ```
 pub fn remainder(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.remainder")
+    da_remainder(ctx, left, right, false, "remainder")
 
 // The remainder with the quotient rounded to NEAREST rather than
 // truncated, so the result can be negative for a positive dividend.
@@ -197,7 +795,7 @@ pub fn remainder(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOu
 // ```
 pub fn remainder_near(ctx: DecContext, left: Decimal,
                       right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.remainder_near")
+    da_remainder(ctx, left, right, true, "remainder-near")
 
 // `left * right + addend`, with ONE rounding at the end.
 //
@@ -221,7 +819,26 @@ pub fn remainder_near(ctx: DecContext, left: Decimal,
 // ```
 pub fn fused_multiply_add(ctx: DecContext, left: Decimal, right: Decimal,
                           addend: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.fused_multiply_add")
+    if decnum.is_nan(left)
+        return deccontext.dc_nan_one(ctx, left, "fused-multiply-add")
+    if decnum.is_nan(right)
+        return deccontext.dc_nan_one(ctx, right, "fused-multiply-add")
+    if decnum.is_nan(addend)
+        return deccontext.dc_nan_one(ctx, addend, "fused-multiply-add")
+    let sign = da_xor(left.sign, right.sign)
+    if decnum.is_infinite(left) or decnum.is_infinite(right)
+        if decnum.is_infinite(left) and decnum.is_finite(right) and decnum.dn_is_zero(right.digits)
+            return deccontext.dc_invalid(ctx, "fused-multiply-add of an infinity by a zero")
+        if decnum.is_infinite(right) and decnum.is_finite(left) and decnum.dn_is_zero(left.digits)
+            return deccontext.dc_invalid(ctx, "fused-multiply-add of an infinity by a zero")
+        if decnum.is_infinite(addend) and addend.sign != sign
+            return deccontext.dc_invalid(ctx, "fused-multiply-add of infinities with opposite signs")
+        return Ok(deccontext.exact(decnum.infinity(sign)))
+    if decnum.is_infinite(addend)
+        return Ok(deccontext.exact(decnum.infinity(addend.sign)))
+    let product = decnum.dn_mul(left.digits, right.digits)
+    let (ca, cb, e) = da_align(product, left.exponent + right.exponent, addend.digits, addend.exponent)
+    da_signed_sum(ctx, sign, ca, addend.sign, cb, e, "fused-multiply-add")
 
 // The magnitude, rounded to the context.
 //
@@ -241,7 +858,11 @@ pub fn fused_multiply_add(ctx: DecContext, left: Decimal, right: Decimal,
 //         Err(e) => println(e.message())
 // ```
 pub fn abs(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.abs")
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "abs")
+    if decnum.is_infinite(d)
+        return Ok(deccontext.exact(decnum.infinity(0)))
+    deccontext.dc_finalize(ctx, 0, d.digits, d.exponent, "abs")
 
 // The negation, rounded to the context: the specification's unary
 // minus, which is `0 - d` and therefore turns `-0` into `0`.
@@ -258,7 +879,7 @@ pub fn abs(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn minus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.minus")
+    subtract(ctx, decnum.zero(), d)
 
 // The specification's unary PLUS: the number brought inside the
 // context, which is the only thing it does.
@@ -279,7 +900,11 @@ pub fn minus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.plus")
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "plus")
+    if not decnum.is_finite(d)
+        return Ok(deccontext.exact(d))
+    deccontext.dc_finalize(ctx, d.sign, d.digits, d.exponent, "plus")
 
 // The sign flipped, with NO rounding and no condition raised.
 //
@@ -296,7 +921,10 @@ pub fn plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //     println(dectext.to_sci_string(decarith.copy_negate(decnum.one())))   // -1
 // ```
 pub fn copy_negate(d: Decimal) -> Decimal
-    todo("decimal-nv.decarith.copy_negate")
+    var s = 1
+    if d.sign == 1
+        s = 0
+    Decimal { sign: s, digits: list.clone(d.digits), exponent: d.exponent, special: d.special }
 
 // The sign cleared, with no rounding and no condition raised: the
 // specification's `copy-abs`.
@@ -310,7 +938,7 @@ pub fn copy_negate(d: Decimal) -> Decimal
 //     println(dectext.to_sci_string(decarith.copy_abs(decnum.one())))   // 1
 // ```
 pub fn copy_abs(d: Decimal) -> Decimal
-    todo("decimal-nv.decarith.copy_abs")
+    Decimal { sign: 0, digits: list.clone(d.digits), exponent: d.exponent, special: d.special }
 
 // `base` raised to an integer power, rounded to the context.
 //
@@ -334,7 +962,37 @@ pub fn copy_abs(d: Decimal) -> Decimal
 //                 Err(e) => println(e.message())
 // ```
 pub fn power_int(ctx: DecContext, base: Decimal, exponent: Int) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.power_int")
+    if decnum.is_nan(base)
+        return deccontext.dc_nan_one(ctx, base, "power")
+    let sign = da_power_sign(base.sign, exponent)
+    if exponent == 0
+        if decnum.is_finite(base) and decnum.dn_is_zero(base.digits)
+            return deccontext.dc_invalid(ctx, "power of zero to the power zero")
+        return Ok(deccontext.exact(decnum.one()))
+    if decnum.is_infinite(base)
+        if exponent < 0
+            return Ok(deccontext.exact(da_zero(sign, 0)))
+        return Ok(deccontext.exact(decnum.infinity(sign)))
+    if decnum.dn_is_zero(base.digits)
+        if exponent < 0
+            return da_divide_by_zero(ctx, sign, "power")
+        return Ok(deccontext.exact(da_zero(sign, 0)))
+    var n = exponent
+    var invert = false
+    if n < 0
+        invert = true
+        n = 0 - n
+    // The exact path stops when the coefficient would grow past this:
+    // beyond it the result cannot be exact in any context that keeps
+    // fewer digits, so the dropped tail is only noise, and the partial
+    // products stay bounded.
+    var cap = 2048
+    if ctx.precision + 64 > cap
+        cap = ctx.precision + 64
+    let (digits, e) = da_power_value(base.digits, base.exponent, n, cap)
+    if invert
+        return da_divide_parts(ctx, sign, [1], 0, digits, e, "power")
+    deccontext.dc_finalize(ctx, sign, digits, e, "power")
 
 // The square root, correctly rounded to the context.
 //
@@ -357,7 +1015,15 @@ pub fn power_int(ctx: DecContext, base: Decimal, exponent: Int) -> Result<DecOut
 //                 Err(e) => println(e.message())
 // ```
 pub fn sqrt(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.sqrt")
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "sqrt")
+    if decnum.is_infinite(d)
+        if d.sign == 1
+            return deccontext.dc_invalid(ctx, "sqrt of a negative infinity")
+        return Ok(deccontext.exact(decnum.infinity(0)))
+    if d.sign == 1 and not decnum.dn_is_zero(d.digits)
+        return deccontext.dc_invalid(ctx, "sqrt of a negative number")
+    da_sqrt_finite(ctx, d.sign, d.digits, d.exponent)
 
 // `d` re-expressed with the same exponent as `pattern`, rounded by the
 // context's mode.
@@ -391,7 +1057,16 @@ pub fn sqrt(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //                         Err(e) => println(e.message())
 // ```
 pub fn quantize(ctx: DecContext, d: Decimal, pattern: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.quantize")
+    if decnum.is_nan(d) or decnum.is_nan(pattern)
+        return deccontext.dc_nan_two(ctx, d, pattern, "quantize")
+    if decnum.is_infinite(d) or decnum.is_infinite(pattern)
+        if decnum.is_infinite(d) and decnum.is_infinite(pattern)
+            return Ok(deccontext.exact(Decimal { sign: d.sign,
+                digits: list.clone(d.digits),
+                exponent: d.exponent,
+                special: d.special }))
+        return deccontext.dc_invalid(ctx, "quantize of an infinity to a finite exponent")
+    da_quantize_at(ctx, d.sign, d.digits, d.exponent, pattern.exponent, "quantize", true)
 
 // `quantize` with the target exponent written as a number.
 //
@@ -414,7 +1089,11 @@ pub fn quantize(ctx: DecContext, d: Decimal, pattern: Decimal) -> Result<DecOutc
 //                 Err(e) => println(e.message())
 // ```
 pub fn rescale(ctx: DecContext, d: Decimal, exponent: Int) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.rescale")
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "rescale")
+    if decnum.is_infinite(d)
+        return deccontext.dc_invalid(ctx, "rescale of an infinity")
+    da_quantize_at(ctx, d.sign, d.digits, d.exponent, exponent, "rescale", true)
 
 // The nearest integer, rounded by the context's mode, WITHOUT raising
 // inexact.
@@ -437,7 +1116,7 @@ pub fn rescale(ctx: DecContext, d: Decimal, exponent: Int) -> Result<DecOutcome,
 //                 Err(e) => println(e.message())
 // ```
 pub fn round_to_integral_value(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.round_to_integral_value")
+    da_round_integral(ctx, d, false)
 
 // The nearest integer, rounded by the context's mode, RAISING inexact
 // when a fractional part was discarded.
@@ -461,7 +1140,7 @@ pub fn round_to_integral_value(ctx: DecContext, d: Decimal) -> Result<DecOutcome
 //                 Err(e) => println(e.message())
 // ```
 pub fn round_to_integral_exact(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.round_to_integral_exact")
+    da_round_integral(ctx, d, true)
 
 // The same value with its trailing zeros removed.
 //
@@ -484,7 +1163,22 @@ pub fn round_to_integral_exact(ctx: DecContext, d: Decimal) -> Result<DecOutcome
 //                 Err(e) => println(e.message())
 // ```
 pub fn reduce(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.reduce")
+    if decnum.is_nan(d)
+        return deccontext.dc_nan_one(ctx, d, "reduce")
+    if not decnum.is_finite(d)
+        return Ok(deccontext.exact(d))
+    if decnum.dn_is_zero(d.digits)
+        return Ok(deccontext.exact(da_zero(d.sign, 0)))
+    match deccontext.dc_finalize(ctx, d.sign, d.digits, d.exponent, "reduce")
+        Err(e) => Err(e)
+        Ok(o)  =>
+            let stripped = decnum.dn_strip_trailing(o.value.digits)
+            let tail = list.len(o.value.digits) - list.len(stripped)
+            Ok(DecOutcome { value: Decimal { sign: o.value.sign,
+                digits: stripped,
+                exponent: o.value.exponent + tail,
+                special: DecFinite },
+            flags: o.flags })
 
 // The next representable number toward positive infinity, in this
 // context.
@@ -505,7 +1199,7 @@ pub fn reduce(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn next_plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.next_plus")
+    da_next_operand(ctx, d, true, "next-plus")
 
 // The next representable number toward negative infinity, in this
 // context: the specification's `next-minus`.
@@ -522,4 +1216,4 @@ pub fn next_plus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
 //         Err(e) => println(e.message())
 // ```
 pub fn next_minus(ctx: DecContext, d: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decarith.next_minus")
+    da_next_operand(ctx, d, false, "next-minus")

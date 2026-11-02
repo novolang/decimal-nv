@@ -1,9 +1,6 @@
 // dectext_tests.nv — the round trip, which is the whole reason a
 // decimal number exists.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.dectext.<fn>`.
-//
 // The reference values are the General Decimal Arithmetic
 // Specification's own, from "to-number", "to-scientific-string" and
 // "to-engineering-string".  Each case below is one of its worked

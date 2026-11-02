@@ -31,6 +31,208 @@
 // for data that is already on the other side and has to be brought
 // across; they are not a bridge to compute over.
 
+use std.float
+use std.math
+use std.str
+use decnum
+use deccontext
+use dectext
+use decfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The decimal digits of an `Int`, most significant first, with any
+// leading minus sign dropped.
+fn dv_digits(n: Int) -> [Int]
+    let text = str.from_int(n)
+    var out: [Int] = []
+    var i = 0
+    if str.byte_at_or(text, 0, 48) == 45
+        i = 1
+    while i < str.len(text)
+        out = list.push(out, str.byte_at_or(text, i, 48) - 48)
+        i = i + 1
+    decnum.dn_trim(out)
+
+// A number whose value is `coefficient * 2^exponent`, as a decimal.
+//
+// The coefficient is a binary significand — at most 53 bits, so an
+// `Int` holds it — and the power of two is multiplied in: a positive
+// exponent doubles the digit list, and a negative one multiplies it by
+// five for each place, because `2^-n` is `5^n * 10^-n`.  The trailing
+// zeros that leaves behind move into the exponent, which is what keeps
+// a value like `2` the two-digit number it is rather than a two
+// followed by fifty-one zeros.
+fn dv_binary_parts(sign: Int, coefficient: Int, exponent: Int) -> Decimal
+    var digits = dv_digits(coefficient)
+    var e = exponent
+    if e >= 0
+        var i = 0
+        while i < e
+            digits = decnum.dn_mul_small(digits, 2)
+            i = i + 1
+    else
+        var i = 0
+        while i < 0 - e
+            digits = decnum.dn_mul_small(digits, 5)
+            i = i + 1
+    let zeros = decnum.dn_trailing_zeros(digits)
+    if zeros > 0
+        digits = list.slice(digits, 0, list.len(digits) - zeros)
+        e = e + zeros
+    Decimal { sign: sign, digits: decnum.dn_trim(digits), exponent: e, special: DecFinite }
+
+// The exact value a binary64 bit pattern denotes.
+//
+// The pattern's fields are read with a shift and a mask each: the sign
+// bit, the eleven exponent bits, the fifty-two significand bits.  An
+// exponent field of all ones is an infinity or a NaN; zero is a
+// subnormal, whose significand carries no implicit leading one;
+// anything else is `significand * 2^(field - 1075)`.
+fn dv_from_bits(pattern: Int) -> Decimal
+    let sign = (pattern >> 63) & 1
+    let field = (pattern >> 52) & 2047
+    let significand = pattern & 4503599627370495
+    if field == 2047
+        if significand != 0
+            return Decimal { sign: sign, digits: [], exponent: 0, special: DecQuietNan }
+        return decnum.infinity(sign)
+    if field == 0
+        if significand == 0
+            return Decimal { sign: sign, digits: [0], exponent: 0, special: DecFinite }
+        return dv_binary_parts(sign, significand, -1074)
+    dv_binary_parts(sign, significand + 4503599627370496, field - 1075)
+
+// Whether two finite numbers have the same value: the same digit
+// string once the trailing zeros are off, at the same exponent, so
+// `2.50` equals `2.5` and every zero equals every zero.
+fn dv_same_value(left: Decimal, right: Decimal) -> Bool
+    let lz = decnum.dn_is_zero(left.digits)
+    let rz = decnum.dn_is_zero(right.digits)
+    if lz or rz
+        return lz and rz
+    if left.sign != right.sign
+        return false
+    let ld = decnum.dn_strip_trailing(decnum.dn_trim(left.digits))
+    let rd = decnum.dn_strip_trailing(decnum.dn_trim(right.digits))
+    let le = left.exponent + list.len(left.digits) - list.len(ld)
+    let re = right.exponent + list.len(right.digits) - list.len(rd)
+    le == re and list.len(ld) == list.len(rd) and decnum.dn_cmp(ld, rd) == 0
+
+// The nearest binary64 to this decimal.
+//
+// The decimal's own text is the input: `str.to_float` parses it with
+// the one rounding IEEE 754 allows, nearest with ties to even, and it
+// answers nothing for a magnitude the binary format cannot hold, which
+// is the out-of-range case.  A NaN and an infinity cross as
+// themselves.  No context is consulted, which is what lets
+// `is_float_exact` ask the same question without one.
+fn dv_to_float(d: Decimal) -> Float
+    if decnum.is_nan(d)
+        return math.nan
+    if decnum.is_infinite(d)
+        if d.sign == 1
+            return 0.0 - math.infinity
+        return math.infinity
+    match str.to_float(dectext.to_sci_string(d))
+        Some(f) => f
+        None    =>
+            if d.sign == 1
+                0.0 - math.infinity
+            else
+                math.infinity
+
+// The conditions a conversion to a `Float` would raise: `overflow`
+// when a finite value lands on an infinity, `underflow` when a
+// non-zero one lands on a zero, and `inexact` whenever the `Float`
+// does not hold the decimal's value exactly.
+fn dv_float_flags(d: Decimal, f: Float) -> DecFlags
+    var flags = deccontext.no_flags()
+    if not decnum.is_finite(d)
+        return flags
+    if math.is_inf(f)
+        flags = deccontext.flag_named(flags, "overflow") ?? flags
+    elif f == 0.0 and not decnum.is_zero(d)
+        flags = deccontext.flag_named(flags, "underflow") ?? flags
+    if not dv_same_value(d, dv_from_bits(float.to_bits(f)))
+        flags = deccontext.flag_named(flags, "inexact") ?? flags
+    flags
+
+// The largest magnitude a 64-bit signed `Int` holds, one digit per
+// element, and the same for the negative end, which reaches one
+// further.
+fn dv_int_limit(negative: Bool) -> [Int]
+    if negative
+        return [9, 2, 2, 3, 3, 7, 2, 0, 3, 6, 8, 5, 4, 7, 7, 5, 8, 0, 8]
+    [9, 2, 2, 3, 3, 7, 2, 0, 3, 6, 8, 5, 4, 7, 7, 5, 8, 0, 7]
+
+// Whether a coefficient fits in a 64-bit signed `Int` of this sign.
+fn dv_int_fits(digits: [Int], negative: Bool) -> Bool
+    let n = list.len(digits)
+    if n < 19
+        return true
+    if n > 19
+        return false
+    decnum.dn_cmp(digits, dv_int_limit(negative)) <= 0
+
+// Whether this coefficient is exactly 2^63, the one magnitude the
+// negative end of an `Int` reaches past the positive one.
+fn dv_is_int_min(digits: [Int]) -> Bool
+    list.len(digits) == 19 and decnum.dn_cmp(digits, dv_int_limit(true)) == 0
+
+// The coefficient of the integer this finite number equals, or `None`
+// when it has a non-zero fractional part.  A digit thrown away that is
+// a zero costs nothing: `42.00` is the integer 42.
+fn dv_integral_digits(d: Decimal) -> ?[Int]
+    let digits = d.digits
+    let n = list.len(digits)
+    if d.exponent >= 0
+        return Some(decnum.dn_trim(decnum.dn_shift(digits, d.exponent)))
+    let cut = n + d.exponent
+    var start = cut
+    if start < 0
+        start = 0
+    var i = start
+    while i < n
+        if digits[i] != 0
+            return None
+        i = i + 1
+    if cut <= 0
+        return Some([0])
+    Some(decnum.dn_trim(list.slice(digits, 0, cut)))
+
+// The integer this finite number rounds to under the context's mode,
+// with how many digits were discarded and whether any of them was
+// non-zero.  A value that is already integral discards nothing.
+fn dv_round_to_integral(ctx: DecContext, d: Decimal) -> ([Int], Int, Bool)
+    let digits = d.digits
+    let n = list.len(digits)
+    if d.exponent >= 0
+        return (decnum.dn_trim(decnum.dn_shift(digits, d.exponent)), 0, false)
+    let cut = n + d.exponent
+    // the first digit thrown away is a zero when the coefficient is
+    // shorter than the discard count — those are the leading zeros of
+    // the discarded string, and zeros cannot break a tie — and the scan
+    // for the rest must then start at the beginning, since every digit
+    // the coefficient has was discarded
+    var first = 0
+    var from = 0
+    if cut >= 0
+        first = digits[cut]
+        from = cut + 1
+    var rest_nonzero = false
+    for i in from..n
+        if digits[i] != 0
+            rest_nonzero = true
+    var kept: [Int] = [0]
+    var last_kept = 0
+    if cut > 0
+        kept = list.slice(digits, 0, cut)
+        last_kept = digits[cut - 1]
+    if deccontext.dc_rounds_up(ctx.rounding, d.sign, first, rest_nonzero, last_kept)
+        kept = decnum.dn_add_small(kept, 1)
+    (decnum.dn_trim(kept), n - cut, first != 0 or rest_nonzero)
+
 // This integer as a decimal number with an exponent of 0.
 //
 // Exact, total, and no context: every `Int` is representable.
@@ -43,7 +245,10 @@
 //     println(dectext.to_sci_string(decconv.from_int(-42)))   // -42
 // ```
 pub fn from_int(value: Int) -> Decimal
-    todo("decimal-nv.decconv.from_int")
+    var s = 0
+    if value < 0
+        s = 1
+    Decimal { sign: s, digits: dv_digits(value), exponent: 0, special: DecFinite }
 
 // The integer this number equals, or a fault naming why it does not.
 //
@@ -66,7 +271,22 @@ pub fn from_int(value: Int) -> Decimal
 //                 Err(e) => println(e.message())   // not convertible
 // ```
 pub fn to_int_exact(d: Decimal) -> Result<Int, DecFault>
-    todo("decimal-nv.decconv.to_int_exact")
+    if decnum.is_nan(d)
+        return Err(DecNotConvertible("a NaN is not an integer"))
+    if decnum.is_infinite(d)
+        return Err(DecNotConvertible("an infinity is not an integer"))
+    match dv_integral_digits(d)
+        None         =>
+            Err(DecNotConvertible("${dectext.to_sci_string(d)} has a fractional part"))
+        Some(digits) =>
+            if not dv_int_fits(digits, d.sign == 1)
+                Err(DecOverflow(decnum.adjusted_exponent(d), 18))
+            elif d.sign == 1 and dv_is_int_min(digits)
+                Ok(math.min_int)
+            elif d.sign == 1
+                Ok(0 - decnum.dn_to_int(digits))
+            else
+                Ok(decnum.dn_to_int(digits))
 
 // The integer this number rounds to under the context's rounding mode.
 //
@@ -91,7 +311,33 @@ pub fn to_int_exact(d: Decimal) -> Result<Int, DecFault>
 //                 Err(e) => println(e.message())
 // ```
 pub fn to_int_rounded(ctx: DecContext, d: Decimal) -> Result<Int, DecFault>
-    todo("decimal-nv.decconv.to_int_rounded")
+    if decnum.is_nan(d)
+        return Err(DecNotConvertible("a NaN is not an integer"))
+    if decnum.is_infinite(d)
+        return Err(DecNotConvertible("an infinity is not an integer"))
+    let (digits, discarded, inexact) = dv_round_to_integral(ctx, d)
+    // the conditions the rounding raised, and the context decides
+    // whether they are the `Err` arm; `dc_check_traps` is where the
+    // precedence between them lives, so they go through it
+    var flags = deccontext.no_flags()
+    if inexact
+        flags = deccontext.flag_named(flags, "inexact") ?? flags
+    if discarded > 0
+        flags = deccontext.flag_named(flags, "rounded") ?? flags
+    let rounded = Decimal { sign: d.sign, digits: digits, exponent: 0, special: DecFinite }
+    match deccontext.dc_check_traps(ctx, DecOutcome { value: rounded, flags: flags },
+                                    "to-int-rounded", decnum.adjusted_exponent(d),
+                                    discarded, d.exponent, 0)
+        Err(e) => Err(e)
+        Ok(_)  =>
+            if not dv_int_fits(digits, d.sign == 1)
+                Err(DecOverflow(decnum.adjusted_exponent(d), 18))
+            elif d.sign == 1 and dv_is_int_min(digits)
+                Ok(math.min_int)
+            elif d.sign == 1
+                Ok(0 - decnum.dn_to_int(digits))
+            else
+                Ok(decnum.dn_to_int(digits))
 
 // The EXACT decimal value of this binary floating-point number.
 //
@@ -112,7 +358,7 @@ pub fn to_int_rounded(ctx: DecContext, d: Decimal) -> Result<Int, DecFault>
 //     println("${decnum.digit_count(decconv.from_float_exact(0.1))}")   // 55
 // ```
 pub fn from_float_exact(value: Float) -> Decimal
-    todo("decimal-nv.decconv.from_float_exact")
+    dv_from_bits(float.to_bits(value))
 
 // The binary floating-point number brought inside a context.
 //
@@ -136,16 +382,20 @@ pub fn from_float_exact(value: Float) -> Decimal
 //         Err(e) => println(e.message())
 // ```
 pub fn from_float_round(ctx: DecContext, value: Float) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.decconv.from_float_round")
+    let d = dv_from_bits(float.to_bits(value))
+    if not decnum.is_finite(d)
+        return Ok(deccontext.exact(d))
+    deccontext.dc_finalize(ctx, d.sign, d.digits, d.exponent, "from-float")
 
 // The nearest binary floating-point number to this decimal.
 //
 // Correctly rounded to nearest with ties to even, which is what IEEE
 // 754 requires of a conversion.  It is inexact whenever the decimal
-// value is not a sum of powers of two, and the outcome's `flags` say
-// so — but the VALUE is a `Float`, so a caller that ignores the flags
-// has silently left exact arithmetic, which is the mistake this
-// package exists to make visible.
+// value is not a sum of powers of two, and a `Float` carries no flag
+// to say so — the context's traps are what refuse the loss, which is
+// why it takes one — so a caller that ignores it has silently left
+// exact arithmetic, which is the mistake this package exists to make
+// visible.
 //
 // An out-of-range value converts to an infinity and raises overflow
 // rather than failing, because that is what the binary format does.
@@ -164,7 +414,21 @@ pub fn from_float_round(ctx: DecContext, value: Float) -> Result<DecOutcome, Dec
 //                 Err(e) => println(e.message())
 // ```
 pub fn to_float(ctx: DecContext, d: Decimal) -> Result<Float, DecFault>
-    todo("decimal-nv.decconv.to_float")
+    let f = dv_to_float(d)
+    var adjusted = 0
+    if decnum.is_finite(d)
+        adjusted = decnum.adjusted_exponent(d)
+    let flags = dv_float_flags(d, f)
+    // the conditions are the decimal's and the binary format's, not the
+    // context's, so the bounds the faults name are the binary format's
+    // own: emax 308 and emin -324
+    if flags.overflow and ctx.traps.overflow
+        return Err(DecOverflow(adjusted, 308))
+    if flags.underflow and ctx.traps.underflow
+        return Err(DecUnderflow(adjusted, -324))
+    if flags.inexact and ctx.traps.inexact
+        return Err(DecInexact("to-float"))
+    Ok(f)
 
 // Whether this decimal converts to a `Float` with no loss.
 //
@@ -184,4 +448,9 @@ pub fn to_float(ctx: DecContext, d: Decimal) -> Result<Float, DecFault>
 //         Ok(d)  => println("${decconv.is_float_exact(d)}")   // false
 // ```
 pub fn is_float_exact(d: Decimal) -> Bool
-    todo("decimal-nv.decconv.is_float_exact")
+    if not decnum.is_finite(d)
+        return false
+    let f = dv_to_float(d)
+    if math.is_inf(f)
+        return false
+    dv_same_value(d, dv_from_bits(float.to_bits(f)))

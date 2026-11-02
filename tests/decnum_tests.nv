@@ -1,10 +1,6 @@
 // decnum_tests.nv — the representation: a sign, a digit list and an
 // exponent, and what each of the three is for.
 //
-// RED ON PURPOSE: every assertion here reaches `not implemented:
-// decimal-nv.decnum.<fn>`.  The suite is the specification the
-// implementation has to satisfy, written before the implementation.
-//
 // The reference values are the General Decimal Arithmetic
 // Specification's own, from its "Introduction" and "Arithmetic
 // operations" sections.

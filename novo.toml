@@ -1,15 +1,10 @@
 [package]
 name        = "decimal-nv"
-version     = "0.0.1"
+version     = "0.1.0"
 description = "Arbitrary-precision decimal arithmetic to the General Decimal Arithmetic Specification: every operation takes a context that fixes the precision, the rounding mode and which of the eight conditions are trapped, and answers the value together with the flags it raised, so a rounded total is never mistaken for an exact one."
 license     = "Apache-2.0"
 
-# An INTERFACE release: every `pub fn` body is a `todo()`, so the
-# signatures and the effect rows are published and nothing is
-# implemented.  `novo pkg publish` recognises the shape and requires
-# both the draft stability and the 0.0.x version; the first
-# implementation is the 0.1.0 published over it.
-stability   = "draft"
+stability   = "experimental"
 
 # `core`.  A decimal number is a sign, a digit list and an exponent,
 # and every operation here is arithmetic over what the caller already
@@ -25,7 +20,7 @@ category    = "science"
 tags        = ["decimal", "money", "currency", "arbitrary-precision", "ieee-754", "rounding", "science"]
 repository  = "https://github.com/novolang/decimal-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.9.0"
+novo        = ">= 0.20.2"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

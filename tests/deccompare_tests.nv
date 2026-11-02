@@ -1,9 +1,6 @@
 // deccompare_tests.nv — two orders, because the numerical one is not
 // an order.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.deccompare.<fn>`.
-//
 // The reference values are the General Decimal Arithmetic
 // Specification's "compare", "compare-total" and "same-quantum"
 // sections.

@@ -1,8 +1,7 @@
 // deccontext_tests.nv — the context is the calculation's settings, and
 // they are a value rather than a global.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.deccontext.<fn>`.  What is asserted is that the two
+// What is asserted is that the two
 // default contexts are the specification's, that every `with_` form
 // changes one field and no other, and that a context which describes
 // no arithmetic says so where it is built.

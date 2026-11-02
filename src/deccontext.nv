@@ -37,6 +37,9 @@
 // an inexact result" and `outcome.flags.inexact` is "this result was
 // inexact", and a caller can hand one straight to the other.
 
+use decnum
+use decfault
+
 // The eight conditions of the specification, as eight booleans.
 //
 // Used twice: as the TRAPS a context arms, and as the FLAGS an
@@ -177,6 +180,320 @@ pub struct DecOutcome
     // result inside the context's range.
     flags: DecFlags
 
+// ── private helpers ──────────────────────────────────────────────────
+
+// The eight conditions' names, in the order the fields of `DecFlags`
+// are declared, and the same names as a list of booleans.
+//
+// Two lists rather than a match over eight fields in each of four
+// places: `flag_names`, `flag_named`, `any_flag` and the setter all
+// walk these, so a ninth condition would be one line here instead of
+// four functions.
+fn dc_names() -> [Str]
+    ["clamped",
+        "division_by_zero",
+        "inexact",
+        "invalid_operation",
+        "overflow",
+        "rounded",
+        "subnormal",
+        "underflow"]
+
+fn dc_bools(f: DecFlags) -> [Bool]
+    [f.clamped,
+        f.division_by_zero,
+        f.inexact,
+        f.invalid_operation,
+        f.overflow,
+        f.rounded,
+        f.subnormal,
+        f.underflow]
+
+// The eight rounding modes, in the order `rounding_name` names them.
+// `rounding_named` walks these and asks each one for its name, so the
+// spelling of a mode lives in exactly one place.
+fn dc_modes() -> [DecRounding]
+    [DecRoundCeiling,
+        DecRoundDown,
+        DecRoundFloor,
+        DecRoundHalfDown,
+        DecRoundHalfEven,
+        DecRoundHalfUp,
+        DecRoundUp,
+        DecRound05Up]
+
+// The set with exactly the `i`th condition set, and nothing else.
+fn dc_at(i: Int) -> DecFlags
+    DecFlags { clamped: i == 0,
+        division_by_zero: i == 1,
+        inexact: i == 2,
+        invalid_operation: i == 3,
+        overflow: i == 4,
+        rounded: i == 5,
+        subnormal: i == 6,
+        underflow: i == 7 }
+
+// The set with the `i`th condition set on top of what is already
+// there.
+fn dc_with(f: DecFlags, i: Int) -> DecFlags
+    merge_flags(f, dc_at(i))
+
+// One more condition set on a flag set, named the specification's way.
+//
+// The context is a value here and not a mutable cell, so a flag is
+// added by building the set again.  The name is one this package
+// writes itself, so a name that is not one of the eight leaves the set
+// alone rather than being refused — `flag_named` is the door that
+// refuses, because it is the one a caller's configuration text comes
+// through.
+fn dc_set(f: DecFlags, name: Str) -> DecFlags
+    flag_named(f, name) ?? f
+
+// The answer to an operation with no defined result: a quiet NaN with
+// the invalid-operation condition, or the fault when the context arms
+// it.
+fn dc_invalid(ctx: DecContext, what: Str) -> Result<DecOutcome, DecFault>
+    var flags = no_flags()
+    flags = dc_set(flags, "invalid_operation")
+    if ctx.traps.invalid_operation
+        return Err(DecInvalidOperation(what))
+    // Every call into `decnum` in this file is spelled with the module
+    // name in front.  The bare spelling of a cross-module call —
+    // `quiet_nan()` here — builds and answers the right value but
+    // strands the call's heap result under `novo test`: every verdict
+    // green and `the run leaked` on the way out.  The qualified
+    // spelling is the specification's own (SPEC § 9.1/§ 9.4) as well as
+    // the one that releases.
+    Ok(DecOutcome { value: decnum.quiet_nan(), flags: flags })
+
+// What an operation answers when one of its operands is a NaN.
+//
+// A signalling NaN raises invalid-operation and is quieted; a quiet
+// NaN passes through carrying nothing.  The sign of the signalling
+// operand is kept, which is what the specification means by copying
+// the sign and the diagnostic.
+fn dc_nan_one(ctx: DecContext, a: Decimal, op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_signaling_nan(a)
+        return dc_invalid(ctx, "${op} of a signalling NaN")
+    Ok(exact(decnum.dn_quieted(a)))
+
+// The same for two operands: the left one is looked at first, because
+// a signalling NaN is louder than a quiet one and either operand
+// answers with the leftmost NaN.
+fn dc_nan_two(ctx: DecContext, a: Decimal, b: Decimal, op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_signaling_nan(a) or decnum.is_signaling_nan(b)
+        return dc_invalid(ctx, "${op} of a signalling NaN")
+    if decnum.is_nan(a)
+        return Ok(exact(decnum.dn_quieted(a)))
+    Ok(exact(decnum.dn_quieted(b)))
+
+// Whether the rounding mode answers an overflow with an infinity.
+//
+// The specification's table: round-down and round-05up give the
+// largest finite number, round-ceiling gives it for a negative result
+// and round-floor for a positive one, and the four remaining modes
+// give an infinity.
+fn dc_overflows_to_infinity(mode: DecRounding, sign: Int) -> Bool
+    match mode
+        DecRoundDown    => false
+        DecRound05Up    => false
+        DecRoundCeiling => sign == 0
+        DecRoundFloor   => sign == 1
+        _               => true
+
+// The largest finite number the context can represent: `precision`
+// nines at the top of the exponent range.
+fn dc_largest(ctx: DecContext, sign: Int) -> Decimal
+    var nines: [Int] = []
+    var i = 0
+    while i < ctx.precision
+        nines = list.push(nines, 9)
+        i = i + 1
+    Decimal { sign: sign,
+        digits: nines,
+        exponent: ctx.emax - ctx.precision + 1,
+        special: DecFinite }
+
+// Whether the rounding mode increments the last retained digit.
+//
+// `first` is the most significant digit thrown away.  It is a ZERO
+// when the coefficient is shorter than the number of digits being
+// discarded, which is what makes 9E-105 against an Etiny of -104 round
+// down to zero under the half modes rather than up to one.
+fn dc_rounds_up(mode: DecRounding, sign: Int, first: Int, rest_nonzero: Bool,
+                last_kept: Int) -> Bool
+    let any_discarded = first != 0 or rest_nonzero
+    match mode
+        DecRoundDown     => false
+        DecRoundUp       => any_discarded
+        DecRoundCeiling  => any_discarded and sign == 0
+        DecRoundFloor    => any_discarded and sign == 1
+        DecRoundHalfUp   => first >= 5
+        DecRoundHalfDown =>
+            if first > 5
+                true
+            else
+                first == 5 and rest_nonzero
+        DecRoundHalfEven =>
+            if first > 5
+                true
+            else if first == 5
+                if rest_nonzero
+                    true
+                else
+                    last_kept % 2 == 1
+            else
+                false
+        DecRound05Up     => any_discarded and (last_kept == 0 or last_kept == 5)
+
+// The traps, in the specification's order of precedence.
+//
+// "any trap enabled for another condition takes precedence over all of
+// these" — another condition meaning one the operation raises itself,
+// than the four rounded conditions — "any Subnormal trap takes
+// precedence over Inexact, any Inexact trap takes precedence over
+// Rounded, and any Rounded trap takes precedence over Clamped."
+//
+// A subnormal result that is inexact IS an underflow, so a subnormal
+// trap on one is answered with the underflow fault, which names a
+// condition that is in force.  There is no `DecSubnormal` variant, so
+// an exact subnormal result is NOT refused: it comes back with the
+// subnormal flag set.  That is a gap in the fault list and it is
+// recorded in the CHANGELOG.
+fn dc_check_traps(ctx: DecContext, outcome: DecOutcome, op: Str, adjusted: Int, discarded: Int,
+                  from_exponent: Int, to_exponent: Int) -> Result<DecOutcome, DecFault>
+    let raised = outcome.flags
+    if raised.overflow and ctx.traps.overflow
+        return Err(DecOverflow(adjusted, ctx.emax))
+    if raised.underflow and ctx.traps.underflow
+        return Err(DecUnderflow(adjusted, ctx.emin))
+    if raised.subnormal and raised.inexact and ctx.traps.subnormal
+        return Err(DecUnderflow(adjusted, ctx.emin))
+    if raised.inexact and ctx.traps.inexact
+        return Err(DecInexact(op))
+    if raised.rounded and ctx.traps.rounded
+        return Err(DecRounded(discarded))
+    if raised.clamped and ctx.traps.clamped
+        return Err(DecClamped(from_exponent, to_exponent))
+    Ok(outcome)
+
+// The rounding engine every operation in this package ends in.
+//
+// It takes the exact intermediate result — a sign, a coefficient, an
+// exponent, and the operation's name for the message a trap builds —
+// and answers the value the context produces together with every
+// condition that fired.  `decarith`, `deccompare`, `decconv` and
+// `dectext` all end here, which is what keeps the flags consistent
+// between them: an operation cannot forget to set one if it never sets
+// one itself.
+//
+// The order is the specification's.  The coefficient is shortened to
+// the precision AND to the smallest exponent the context can hold
+// (Etiny) in one rounding, because rounding twice is how a double
+// rounding error gets in.  The adjusted exponent of the result is
+// compared with Emax to decide overflow.  The adjusted exponent of the
+// value BEFORE rounding is what decides subnormality, because the
+// specification asks that question before any rounding, and underflow
+// is subnormal AND inexact.
+fn dc_finalize(ctx: DecContext, sign: Int, digits: [Int], exponent: Int,
+               op: Str) -> Result<DecOutcome, DecFault>
+    let precision = ctx.precision
+    if precision < 1 or ctx.emin > ctx.emax
+        return Err(DecContextInvalid("precision ${precision} with emin ${ctx.emin} and emax ${ctx.emax}"))
+    let emax = ctx.emax
+    let emin = ctx.emin
+    let etiny = emin - precision + 1
+    var top = emax
+    if ctx.clamp
+        top = emax - precision + 1
+    let entry = decnum.dn_trim(digits)
+    if decnum.dn_is_zero(entry)
+        // A zero is exact: no digits are discarded and the value cannot
+        // change, so all that can happen to it is its exponent being
+        // brought inside the range — and that is the clamped condition.
+        var e0 = exponent
+        if e0 < etiny
+            e0 = etiny
+        else if e0 > top
+            e0 = top
+        var zflags = no_flags()
+        if e0 != exponent
+            zflags = dc_set(zflags, "clamped")
+        let zero = Decimal { sign: sign, digits: [0], exponent: e0, special: DecFinite }
+        return dc_check_traps(ctx, DecOutcome { value: zero, flags: zflags }, op, e0, 0, exponent, e0)
+    // How many digits have to go: everything past the precision, and
+    // everything below the smallest exponent the context can hold.
+    var discarded = list.len(entry) - precision
+    if discarded < 0
+        discarded = 0
+    if etiny - exponent > discarded
+        discarded = etiny - exponent
+    let adjusted_before = exponent + list.len(entry) - 1
+    var e = exponent
+    // a copy, because a `var` list cannot be made from a `let` one
+    // (E2038): the rebindings below only ever replace it wholesale, but
+    // the compiler cannot know that
+    var coef = entry[:]
+    var flags = no_flags()
+    if discarded > 0
+        flags = dc_set(flags, "rounded")
+        let n = list.len(entry)
+        var cut = n - discarded
+        if cut < 0
+            cut = 0
+        var first = 0
+        if discarded <= n
+            first = entry[cut]
+        // The digits after the first thrown away decide a tie, and when
+        // the coefficient is shorter than the discard count they are
+        // every digit it has — the missing ones are the leading zeros
+        // of the discarded string, and zeros cannot break a tie.
+        var rest_nonzero = false
+        var from = 0
+        if discarded <= n
+            from = cut + 1
+        for i in from..n
+            if entry[i] != 0
+                rest_nonzero = true
+        if first != 0 or rest_nonzero
+            flags = dc_set(flags, "inexact")
+        var last_kept = 0
+        if cut > 0
+            last_kept = entry[cut - 1]
+        var kept = list.slice(entry, 0, cut)
+        if dc_rounds_up(ctx.rounding, sign, first, rest_nonzero, last_kept)
+            kept = decnum.dn_add_small(kept, 1)
+        e = e + discarded
+        if cut > 0 and list.len(kept) > cut
+            // the increment carried into a new digit — 999 becoming
+            // 1000 — so the coefficient keeps its width by dropping the
+            // zero and the exponent carries the one
+            kept = list.slice(kept, 0, cut)
+            e = e + 1
+        coef = decnum.dn_trim(kept)
+    let adjusted_after = e + list.len(coef) - 1
+    if adjusted_after > emax
+        flags = dc_set(flags, "overflow")
+        flags = dc_set(flags, "inexact")
+        flags = dc_set(flags, "rounded")
+        var value = dc_largest(ctx, sign)
+        if dc_overflows_to_infinity(ctx.rounding, sign)
+            value = decnum.infinity(sign)
+        return dc_check_traps(ctx, DecOutcome { value: value, flags: flags }, op, adjusted_after, discarded, e, e)
+    if adjusted_before < emin
+        flags = dc_set(flags, "subnormal")
+        if flags.inexact
+            flags = dc_set(flags, "underflow")
+    if ctx.clamp and e > top
+        // fold-down: the exponent is too large for the representation
+        // even though the number is inside the range, so zeros are
+        // appended to the coefficient and the exponent comes down
+        coef = decnum.dn_shift(coef, e - top)
+        flags = dc_set(flags, "clamped")
+        e = top
+    let value = Decimal { sign: sign, digits: coef, exponent: e, special: DecFinite }
+    dc_check_traps(ctx, DecOutcome { value: value, flags: flags }, op, adjusted_after, discarded, exponent, e)
+
 // An outcome with no condition raised.
 //
 // What an implementation returns from an exact operation, and what a
@@ -192,7 +509,7 @@ pub struct DecOutcome
 //     println("${o.flags.rounded}")   // false
 // ```
 pub fn exact(value: Decimal) -> DecOutcome
-    todo("decimal-nv.deccontext.exact")
+    DecOutcome { value: value, flags: no_flags() }
 
 // A flag set with nothing set.
 //
@@ -206,7 +523,14 @@ pub fn exact(value: Decimal) -> DecOutcome
 //     println("${deccontext.any_flag(deccontext.no_flags())}")   // false
 // ```
 pub fn no_flags() -> DecFlags
-    todo("decimal-nv.deccontext.no_flags")
+    DecFlags { clamped: false,
+        division_by_zero: false,
+        inexact: false,
+        invalid_operation: false,
+        overflow: false,
+        rounded: false,
+        subnormal: false,
+        underflow: false }
 
 // Whether any condition in this set is set.
 //
@@ -220,7 +544,7 @@ pub fn no_flags() -> DecFlags
 //     println("${deccontext.any_flag(deccontext.no_flags())}")   // false
 // ```
 pub fn any_flag(f: DecFlags) -> Bool
-    todo("decimal-nv.deccontext.any_flag")
+    f.clamped or f.division_by_zero or f.inexact or f.invalid_operation or f.overflow or f.rounded or f.subnormal or f.underflow
 
 // The union of two flag sets.
 //
@@ -237,7 +561,15 @@ pub fn any_flag(f: DecFlags) -> Bool
 //     println("${merged.rounded}")   // false
 // ```
 pub fn merge_flags(left: DecFlags, right: DecFlags) -> DecFlags
-    todo("decimal-nv.deccontext.merge_flags")
+    DecFlags {
+        clamped: left.clamped or right.clamped,
+        division_by_zero: left.division_by_zero or right.division_by_zero,
+        inexact: left.inexact or right.inexact,
+        invalid_operation: left.invalid_operation or right.invalid_operation,
+        overflow: left.overflow or right.overflow,
+        rounded: left.rounded or right.rounded,
+        subnormal: left.subnormal or right.subnormal,
+        underflow: left.underflow or right.underflow }
 
 // The names of the conditions set in this flag set, in the
 // specification's spelling.
@@ -253,7 +585,13 @@ pub fn merge_flags(left: DecFlags, right: DecFlags) -> DecFlags
 //     println("${deccontext.flag_names(deccontext.no_flags())}")   // []
 // ```
 pub fn flag_names(f: DecFlags) -> [Str]
-    todo("decimal-nv.deccontext.flag_names")
+    let names = dc_names()
+    let set = dc_bools(f)
+    var out: [Str] = []
+    for i in 0..8
+        if set[i]
+            out = list.push(out, names[i])
+    out
 
 // A flag set with one condition set, named by the specification's
 // spelling.
@@ -271,7 +609,13 @@ pub fn flag_names(f: DecFlags) -> [Str]
 //         None    => println("not a condition")
 // ```
 pub fn flag_named(f: DecFlags, name: Str) -> ?DecFlags
-    todo("decimal-nv.deccontext.flag_named")
+    let names = dc_names()
+    var i = 0
+    while i < 8
+        if names[i] == name
+            return Some(dc_with(f, i))
+        i = i + 1
+    None
 
 // The specification's BASIC default context.
 //
@@ -288,7 +632,18 @@ pub fn flag_named(f: DecFlags, name: Str) -> ?DecFlags
 //     println("${ctx.precision} ${ctx.traps.division_by_zero}")   // 9 true
 // ```
 pub fn basic() -> DecContext
-    todo("decimal-nv.deccontext.basic")
+    var traps = no_flags()
+    traps = dc_set(traps, "clamped")
+    traps = dc_set(traps, "division_by_zero")
+    traps = dc_set(traps, "invalid_operation")
+    traps = dc_set(traps, "overflow")
+    traps = dc_set(traps, "underflow")
+    DecContext { precision: 9,
+        rounding: DecRoundHalfUp,
+        emin: -999999,
+        emax: 999999,
+        traps: traps,
+        clamp: false }
 
 // The specification's EXTENDED default context.
 //
@@ -306,7 +661,12 @@ pub fn basic() -> DecContext
 //     println("${ctx.traps.overflow}")   // false
 // ```
 pub fn extended() -> DecContext
-    todo("decimal-nv.deccontext.extended")
+    DecContext { precision: 9,
+        rounding: DecRoundHalfEven,
+        emin: -999999,
+        emax: 999999,
+        traps: no_flags(),
+        clamp: false }
 
 // A context for money: two decimal places, round-half-up, and inexact
 // trapped.
@@ -329,7 +689,21 @@ pub fn extended() -> DecContext
 //     println("${ctx.traps.inexact}")   // true
 // ```
 pub fn money(places: Int) -> DecContext
-    todo("decimal-nv.deccontext.money")
+    // Seven integer digits and the ledger's places: a two-place
+    // ledger records up to 9,999,999.99, and `money(2)` keeps nine
+    // significant digits, the same as the two default contexts.
+    // `places` cannot move the exponent range — the doc block above
+    // fixes it at the specification's own — so it is the precision
+    // that carries it.
+    var traps = no_flags()
+    traps = dc_set(traps, "inexact")
+    traps = dc_set(traps, "invalid_operation")
+    DecContext { precision: places + 7,
+        rounding: DecRoundHalfUp,
+        emin: -999999,
+        emax: 999999,
+        traps: traps,
+        clamp: false }
 
 // The same context with a different precision.
 //
@@ -341,7 +715,12 @@ pub fn money(places: Int) -> DecContext
 //     println("${ctx.precision}")   // 34
 // ```
 pub fn with_precision(ctx: DecContext, precision: Int) -> DecContext
-    todo("decimal-nv.deccontext.with_precision")
+    DecContext { precision: precision,
+        rounding: ctx.rounding,
+        emin: ctx.emin,
+        emax: ctx.emax,
+        traps: ctx.traps,
+        clamp: ctx.clamp }
 
 // The same context with a different rounding mode.
 //
@@ -353,7 +732,12 @@ pub fn with_precision(ctx: DecContext, precision: Int) -> DecContext
 //     println(deccontext.rounding_name(ctx.rounding))   // round-half-up
 // ```
 pub fn with_rounding(ctx: DecContext, rounding: DecRounding) -> DecContext
-    todo("decimal-nv.deccontext.with_rounding")
+    DecContext { precision: ctx.precision,
+        rounding: rounding,
+        emin: ctx.emin,
+        emax: ctx.emax,
+        traps: ctx.traps,
+        clamp: ctx.clamp }
 
 // The same context with a different exponent range.
 //
@@ -365,7 +749,12 @@ pub fn with_rounding(ctx: DecContext, rounding: DecRounding) -> DecContext
 //     println("${ctx.emax}")   // 6144
 // ```
 pub fn with_exponent_range(ctx: DecContext, emin: Int, emax: Int) -> DecContext
-    todo("decimal-nv.deccontext.with_exponent_range")
+    DecContext { precision: ctx.precision,
+        rounding: ctx.rounding,
+        emin: emin,
+        emax: emax,
+        traps: ctx.traps,
+        clamp: ctx.clamp }
 
 // The same context with a different set of traps.
 //
@@ -377,7 +766,12 @@ pub fn with_exponent_range(ctx: DecContext, emin: Int, emax: Int) -> DecContext
 //     println("${ctx.traps.invalid_operation}")   // false
 // ```
 pub fn trapping(ctx: DecContext, traps: DecFlags) -> DecContext
-    todo("decimal-nv.deccontext.trapping")
+    DecContext { precision: ctx.precision,
+        rounding: ctx.rounding,
+        emin: ctx.emin,
+        emax: ctx.emax,
+        traps: traps,
+        clamp: ctx.clamp }
 
 // The same context with clamping on or off.
 //
@@ -389,7 +783,12 @@ pub fn trapping(ctx: DecContext, traps: DecFlags) -> DecContext
 //     println("${ctx.clamp}")   // true
 // ```
 pub fn with_clamp(ctx: DecContext, clamp: Bool) -> DecContext
-    todo("decimal-nv.deccontext.with_clamp")
+    DecContext { precision: ctx.precision,
+        rounding: ctx.rounding,
+        emin: ctx.emin,
+        emax: ctx.emax,
+        traps: ctx.traps,
+        clamp: clamp }
 
 // Whether this context describes an arithmetic at all, and which field
 // is wrong if it does not.
@@ -409,7 +808,11 @@ pub fn with_clamp(ctx: DecContext, clamp: Bool) -> DecContext
 //         None    => println("usable")
 // ```
 pub fn check(ctx: DecContext) -> ?DecFault
-    todo("decimal-nv.deccontext.check")
+    if ctx.precision < 1
+        return Some(DecContextInvalid("precision ${ctx.precision}"))
+    if ctx.emin > ctx.emax
+        return Some(DecContextInvalid("emin ${ctx.emin} is above emax ${ctx.emax}"))
+    None
 
 // The rounding mode's name, in the specification's spelling:
 // `"round-half-even"`, `"round-05up"`.
@@ -421,7 +824,15 @@ pub fn check(ctx: DecContext) -> ?DecFault
 //     println(deccontext.rounding_name(DecRoundCeiling))   // round-ceiling
 // ```
 pub fn rounding_name(r: DecRounding) -> Str
-    todo("decimal-nv.deccontext.rounding_name")
+    match r
+        DecRoundCeiling  => "round-ceiling"
+        DecRoundDown     => "round-down"
+        DecRoundFloor    => "round-floor"
+        DecRoundHalfDown => "round-half-down"
+        DecRoundHalfEven => "round-half-even"
+        DecRoundHalfUp   => "round-half-up"
+        DecRoundUp       => "round-up"
+        DecRound05Up     => "round-05up"
 
 // The rounding mode a name denotes, or `None`.
 //
@@ -440,4 +851,10 @@ pub fn rounding_name(r: DecRounding) -> Str
 //         None    => println("no such mode")
 // ```
 pub fn rounding_named(name: Str) -> ?DecRounding
-    todo("decimal-nv.deccontext.rounding_named")
+    let modes = dc_modes()
+    var i = 0
+    while i < 8
+        if rounding_name(modes[i]) == name
+            return Some(modes[i])
+        i = i + 1
+    None

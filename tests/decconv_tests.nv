@@ -1,8 +1,5 @@
 // decconv_tests.nv — the borders, and the different loss at each.
 //
-// RED ON PURPOSE: every assertion reaches `not implemented:
-// decimal-nv.decconv.<fn>`.
-//
 // The reference value in the fourth case is the exact decimal
 // expansion of the IEEE 754 binary64 number nearest to 0.1, which is
 // 0.1000000000000000055511151231257827021181583404541015625 — 55

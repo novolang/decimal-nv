@@ -61,6 +61,12 @@
 // fn main() [io]
 //     println("${decnum.is_finite(decnum.zero())}")   // true
 // ```
+
+use deccontext
+use decfault
+
+// What kind of value a `Decimal` holds: a finite number, an infinity,
+// a quiet NaN or a signalling NaN.
 pub enum DecSpecial
     // An ordinary number: sign, coefficient, exponent.
     DecFinite
@@ -105,6 +111,236 @@ pub struct Decimal
     // Whether this is a finite number, an infinity or a NaN.
     special: DecSpecial
 
+// ── private helpers ──────────────────────────────────────────────────
+
+// The canonical coefficient: at least one digit, and no leading zero.
+//
+// `finite` is the only door a caller's digit list comes through, and
+// every helper below answers digits in this form, so a coefficient the
+// package holds has one spelling for each value and `[0]` is the one
+// spelling of zero.
+fn dn_trim(digits: [Int]) -> [Int]
+    let n = list.len(digits)
+    if n == 0
+        return [0]
+    var i = 0
+    while i < n - 1 and digits[i] == 0
+        i = i + 1
+    list.slice(digits, i, n)
+
+// The same coefficient without its trailing zeros, which is the
+// shortest digit string with this value: `100` becomes `1`.
+fn dn_strip_trailing(digits: [Int]) -> [Int]
+    var e = list.len(digits)
+    while e > 1 and digits[e - 1] == 0
+        e = e - 1
+    list.slice(digits, 0, e)
+
+// How many trailing zeros a coefficient has; 0 for a zero.
+fn dn_trailing_zeros(digits: [Int]) -> Int
+    var n = 0
+    var i = list.len(digits) - 1
+    while i > 0 and digits[i] == 0
+        n = n + 1
+        i = i - 1
+    n
+
+// Whether a coefficient is zero.  An empty list counts, which keeps
+// this total over the digit list of an infinity.
+fn dn_is_zero(digits: [Int]) -> Bool
+    var i = 0
+    while i < list.len(digits)
+        if digits[i] != 0
+            return false
+        i = i + 1
+    true
+
+// The magnitude order of two coefficients: -1, 0 or 1.
+//
+// A digit list is most significant digit first, so the longer one is
+// the larger — once the leading zeros are stepped over, which is why
+// they are skipped rather than counted.
+fn dn_cmp(a: [Int], b: [Int]) -> Int
+    let na = list.len(a)
+    let nb = list.len(b)
+    var ia = 0
+    while ia < na - 1 and a[ia] == 0
+        ia = ia + 1
+    var ib = 0
+    while ib < nb - 1 and b[ib] == 0
+        ib = ib + 1
+    let la = na - ia
+    let lb = nb - ib
+    if la > lb
+        return 1
+    if la < lb
+        return -1
+    var i = 0
+    while i < la
+        if a[ia + i] > b[ib + i]
+            return 1
+        if a[ia + i] < b[ib + i]
+            return -1
+        i = i + 1
+    0
+
+// The coefficient sum, digit by digit from the least significant end.
+fn dn_add(a: [Int], b: [Int]) -> [Int]
+    var out: [Int] = []
+    var i = list.len(a) - 1
+    var j = list.len(b) - 1
+    var carry = 0
+    while i >= 0 or j >= 0
+        var s = carry
+        if i >= 0
+            s = s + a[i]
+            i = i - 1
+        if j >= 0
+            s = s + b[j]
+            j = j - 1
+        out = list.push(out, s % 10)
+        carry = s / 10
+    if carry > 0
+        out = list.push(out, carry)
+    dn_trim(list.rev(out))
+
+// The coefficient difference `a - b`, for `a` no smaller than `b`.
+fn dn_sub(a: [Int], b: [Int]) -> [Int]
+    var out: [Int] = []
+    var i = list.len(a) - 1
+    var j = list.len(b) - 1
+    var borrow = 0
+    while i >= 0
+        var d = a[i] - borrow
+        if j >= 0
+            d = d - b[j]
+            j = j - 1
+        if d < 0
+            d = d + 10
+            borrow = 1
+        else
+            borrow = 0
+        out = list.push(out, d)
+        i = i - 1
+    dn_trim(list.rev(out))
+
+// A coefficient plus a small non-negative integer, which is how a
+// quotient digit, a `1` for the round-half-up carry and a next-plus all
+// arrive.
+fn dn_add_small(a: [Int], k: Int) -> [Int]
+    var out: [Int] = []
+    var carry = k
+    var i = list.len(a) - 1
+    while i >= 0
+        let s = a[i] + carry
+        out = list.push(out, s % 10)
+        carry = s / 10
+        i = i - 1
+    while carry > 0
+        out = list.push(out, carry % 10)
+        carry = carry / 10
+    dn_trim(list.rev(out))
+
+// A coefficient minus a small non-negative integer no larger than 9,
+// for a coefficient at least that large: what next-minus subtracts.
+fn dn_sub_small(a: [Int], k: Int) -> [Int]
+    var out: [Int] = []
+    var borrow = k
+    var i = list.len(a) - 1
+    while i >= 0
+        var d = a[i] - borrow
+        borrow = 0
+        if d < 0
+            d = d + 10
+            borrow = 1
+        out = list.push(out, d)
+        i = i - 1
+    dn_trim(list.rev(out))
+
+// The coefficient product, schoolbook.  Products and carries are
+// accumulated as machine integers and normalised leftwards afterwards,
+// which is why the accumulator is not kept in 0..9 as it is built.
+fn dn_mul(a: [Int], b: [Int]) -> [Int]
+    let na = list.len(a)
+    let nb = list.len(b)
+    var acc: [Int] = list.zeros(na + nb)
+    var i = na - 1
+    while i >= 0
+        var j = nb - 1
+        while j >= 0
+            acc[i + j + 1] = acc[i + j + 1] + a[i] * b[j]
+            j = j - 1
+        i = i - 1
+    var k = na + nb - 1
+    while k > 0
+        acc[k - 1] = acc[k - 1] + acc[k] / 10
+        acc[k] = acc[k] % 10
+        k = k - 1
+    dn_trim(acc)
+
+// A coefficient times one digit, 0 through 9.
+fn dn_mul_small(a: [Int], k: Int) -> [Int]
+    if k == 0
+        return [0]
+    var out: [Int] = []
+    var carry = 0
+    var i = list.len(a) - 1
+    while i >= 0
+        let p = a[i] * k + carry
+        out = list.push(out, p % 10)
+        carry = p / 10
+        i = i - 1
+    while carry > 0
+        out = list.push(out, carry % 10)
+        carry = carry / 10
+    dn_trim(list.rev(out))
+
+// A coefficient scaled by `10^k`, for a non-negative `k`.
+fn dn_shift(a: [Int], k: Int) -> [Int]
+    if k <= 0
+        return list.clone(a)
+    list.concat(a, list.zeros(k))
+
+// Long division of a coefficient by a non-zero one: the quotient and
+// the remainder, both canonical.
+//
+// The remainder invariant is `rem < b` at each step, so the digit that
+// comes out of the trial subtraction loop is 0 through 9 — and the
+// loop is written to subtract until it is under `b` rather than to
+// count to nine, because a counting loop would need that invariant to
+// be an assumption.
+fn dn_divmod(a: [Int], b: [Int]) -> ([Int], [Int])
+    if dn_cmp(a, b) < 0
+        return ([0], list.clone(a))
+    var q: [Int] = []
+    var rem: [Int] = [0]
+    for digit in a
+        rem = dn_add_small(dn_shift(rem, 1), digit)
+        var d = 0
+        while dn_cmp(rem, b) >= 0
+            rem = dn_sub(rem, b)
+            d = d + 1
+        q = list.push(q, d)
+    (dn_trim(q), dn_trim(rem))
+
+// A NaN operand as it leaves an operation: quiet, carrying the sign
+// and the diagnostic of the one that went in.  The specification's
+// rule for a signalling NaN that reaches an operation.
+fn dn_quieted(d: Decimal) -> Decimal
+    Decimal { sign: d.sign,
+        digits: list.clone(d.digits),
+        exponent: d.exponent,
+        special: DecQuietNan }
+
+// A coefficient as an `Int`.  The caller guarantees it fits, which
+// every use in this package establishes by comparing against
+// `10^18` first.
+fn dn_to_int(digits: [Int]) -> Int
+    var v = 0
+    for digit in digits
+        v = v * 10 + digit
+    v
+
 // A finite number from a sign, a coefficient and an exponent.
 //
 // `sign` is 0 or 1; anything else is `DecBadSyntax`.  `digits` must be
@@ -122,7 +358,18 @@ pub struct Decimal
 //         Err(e) => println(e.message())
 // ```
 pub fn finite(sign: Int, digits: [Int], exponent: Int) -> Result<Decimal, DecFault>
-    todo("decimal-nv.decnum.finite")
+    if sign != 0 and sign != 1
+        return Err(DecBadSyntax("sign ${sign} is neither 0 nor 1"))
+    let n = list.len(digits)
+    if n == 0
+        return Err(DecBadSyntax("a finite number needs at least one coefficient digit"))
+    var i = 0
+    while i < n
+        let d = digits[i]
+        if d < 0 or d > 9
+            return Err(DecBadSyntax("coefficient digit ${d} at position ${i} is not 0 through 9"))
+        i = i + 1
+    Ok(Decimal { sign: sign, digits: dn_trim(digits), exponent: exponent, special: DecFinite })
 
 // The number zero, with a positive sign and an exponent of 0.
 //
@@ -133,7 +380,7 @@ pub fn finite(sign: Int, digits: [Int], exponent: Int) -> Result<Decimal, DecFau
 //     println("${decnum.is_zero(decnum.zero())}")   // true
 // ```
 pub fn zero() -> Decimal
-    todo("decimal-nv.decnum.zero")
+    Decimal { sign: 0, digits: [0], exponent: 0, special: DecFinite }
 
 // The number one.
 //
@@ -144,7 +391,7 @@ pub fn zero() -> Decimal
 //     println("${decnum.digit_count(decnum.one())}")   // 1
 // ```
 pub fn one() -> Decimal
-    todo("decimal-nv.decnum.one")
+    Decimal { sign: 0, digits: [1], exponent: 0, special: DecFinite }
 
 // An infinity with this sign: 0 for `Infinity`, 1 for `-Infinity`.
 //
@@ -155,7 +402,10 @@ pub fn one() -> Decimal
 //     println("${decnum.is_infinite(decnum.infinity(1))}")   // true
 // ```
 pub fn infinity(sign: Int) -> Decimal
-    todo("decimal-nv.decnum.infinity")
+    var s = 0
+    if sign == 1
+        s = 1
+    Decimal { sign: s, digits: [], exponent: 0, special: DecInfinite }
 
 // A quiet NaN with an empty payload.
 //
@@ -166,7 +416,7 @@ pub fn infinity(sign: Int) -> Decimal
 //     println("${decnum.is_nan(decnum.quiet_nan())}")   // true
 // ```
 pub fn quiet_nan() -> Decimal
-    todo("decimal-nv.decnum.quiet_nan")
+    Decimal { sign: 0, digits: [], exponent: 0, special: DecQuietNan }
 
 // A signalling NaN with an empty payload.
 //
@@ -180,7 +430,7 @@ pub fn quiet_nan() -> Decimal
 //     println("${decnum.is_signaling_nan(decnum.signaling_nan())}")   // true
 // ```
 pub fn signaling_nan() -> Decimal
-    todo("decimal-nv.decnum.signaling_nan")
+    Decimal { sign: 0, digits: [], exponent: 0, special: DecSignalingNan }
 
 // Whether this is an ordinary number: not an infinity and not a NaN.
 //
@@ -191,7 +441,9 @@ pub fn signaling_nan() -> Decimal
 //     println("${decnum.is_finite(decnum.infinity(0))}")   // false
 // ```
 pub fn is_finite(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_finite")
+    match d.special
+        DecFinite => true
+        _         => false
 
 // Whether this is an infinity, of either sign.
 //
@@ -202,7 +454,9 @@ pub fn is_finite(d: Decimal) -> Bool
 //     println("${decnum.is_infinite(decnum.infinity(0))}")   // true
 // ```
 pub fn is_infinite(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_infinite")
+    match d.special
+        DecInfinite => true
+        _           => false
 
 // Whether this is a NaN, quiet or signalling.
 //
@@ -213,7 +467,10 @@ pub fn is_infinite(d: Decimal) -> Bool
 //     println("${decnum.is_nan(decnum.signaling_nan())}")   // true
 // ```
 pub fn is_nan(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_nan")
+    match d.special
+        DecQuietNan     => true
+        DecSignalingNan => true
+        _               => false
 
 // Whether this is a signalling NaN specifically.
 //
@@ -224,7 +481,9 @@ pub fn is_nan(d: Decimal) -> Bool
 //     println("${decnum.is_signaling_nan(decnum.quiet_nan())}")   // false
 // ```
 pub fn is_signaling_nan(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_signaling_nan")
+    match d.special
+        DecSignalingNan => true
+        _               => false
 
 // Whether this is a zero of either sign.
 //
@@ -238,7 +497,7 @@ pub fn is_signaling_nan(d: Decimal) -> Bool
 //     println("${decnum.is_zero(decnum.zero())}")   // true
 // ```
 pub fn is_zero(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_zero")
+    is_finite(d) and dn_is_zero(d.digits)
 
 // Whether the sign is negative, which `-0` and `-NaN` both are.
 //
@@ -254,7 +513,7 @@ pub fn is_zero(d: Decimal) -> Bool
 //     println("${decnum.is_signed(decnum.infinity(1))}")   // true
 // ```
 pub fn is_signed(d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_signed")
+    d.sign == 1
 
 // Whether this number's exponent and digit count fit inside this
 // context.
@@ -271,7 +530,11 @@ pub fn is_signed(d: Decimal) -> Bool
 //     println("${decnum.is_normal(deccontext.extended(), decnum.one())}")   // true
 // ```
 pub fn is_normal(ctx: DecContext, d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_normal")
+    if not is_finite(d)
+        return false
+    if dn_is_zero(d.digits)
+        return false
+    adjusted_exponent(d) >= ctx.emin
 
 // Whether this number is subnormal in this context: finite, non-zero,
 // and with an adjusted exponent below the context's `emin`.
@@ -284,7 +547,11 @@ pub fn is_normal(ctx: DecContext, d: Decimal) -> Bool
 //     println("${decnum.is_subnormal(deccontext.extended(), decnum.one())}")   // false
 // ```
 pub fn is_subnormal(ctx: DecContext, d: Decimal) -> Bool
-    todo("decimal-nv.decnum.is_subnormal")
+    if not is_finite(d)
+        return false
+    if dn_is_zero(d.digits)
+        return false
+    adjusted_exponent(d) < ctx.emin
 
 // The sign, as 0 or 1.
 //
@@ -295,7 +562,7 @@ pub fn is_subnormal(ctx: DecContext, d: Decimal) -> Bool
 //     println("${decnum.sign_of(decnum.zero())}")   // 0
 // ```
 pub fn sign_of(d: Decimal) -> Int
-    todo("decimal-nv.decnum.sign_of")
+    d.sign
 
 // The coefficient, most significant digit first.
 //
@@ -310,7 +577,7 @@ pub fn sign_of(d: Decimal) -> Int
 //     println("${decnum.coefficient(decnum.one())}")   // [1]
 // ```
 pub fn coefficient(d: Decimal) -> [Int]
-    todo("decimal-nv.decnum.coefficient")
+    list.clone(d.digits)
 
 // The exponent: the power of ten the coefficient is multiplied by.
 //
@@ -324,7 +591,7 @@ pub fn coefficient(d: Decimal) -> [Int]
 //     println("${decnum.exponent_of(decnum.one())}")   // 0
 // ```
 pub fn exponent_of(d: Decimal) -> Int
-    todo("decimal-nv.decnum.exponent_of")
+    d.exponent
 
 // How many digits the coefficient has.
 //
@@ -338,7 +605,7 @@ pub fn exponent_of(d: Decimal) -> Int
 //     println("${decnum.digit_count(decnum.zero())}")   // 1
 // ```
 pub fn digit_count(d: Decimal) -> Int
-    todo("decimal-nv.decnum.digit_count")
+    list.len(d.digits)
 
 // The ADJUSTED exponent: `exponent + digit_count - 1`.
 //
@@ -359,7 +626,7 @@ pub fn digit_count(d: Decimal) -> Int
 //         Err(e) => println(e.message())
 // ```
 pub fn adjusted_exponent(d: Decimal) -> Int
-    todo("decimal-nv.decnum.adjusted_exponent")
+    d.exponent + list.len(d.digits) - 1
 
 // The specification's `number-class`, as its own string.
 //
@@ -378,4 +645,26 @@ pub fn adjusted_exponent(d: Decimal) -> Int
 //     println(decnum.class_name(deccontext.extended(), decnum.zero()))   // +Zero
 // ```
 pub fn class_name(ctx: DecContext, d: Decimal) -> Str
-    todo("decimal-nv.decnum.class_name")
+    match d.special
+        DecSignalingNan => "sNaN"
+        DecQuietNan     => "NaN"
+        DecInfinite     =>
+            if d.sign == 1
+                "-Infinity"
+            else
+                "+Infinity"
+        DecFinite       =>
+            if dn_is_zero(d.digits)
+                if d.sign == 1
+                    "-Zero"
+                else
+                    "+Zero"
+            else if is_subnormal(ctx, d)
+                if d.sign == 1
+                    "-Subnormal"
+                else
+                    "+Subnormal"
+            else if d.sign == 1
+                "-Normal"
+            else
+                "+Normal"

@@ -35,6 +35,233 @@
 // case look like a failure rather than an answer.  `compare_total`,
 // which has no NaN arm, answers an `Int`.
 
+use decnum
+use deccontext
+use decfault
+
+// ── private helpers ──────────────────────────────────────────────────
+
+// The kind of a number, in the order the total order ranks the kinds
+// within one sign: finite, infinite, quiet NaN, signalling NaN.
+fn dp_kind(d: Decimal) -> Int
+    if decnum.is_finite(d)
+        return 0
+    if decnum.is_infinite(d)
+        return 1
+    if decnum.is_signaling_nan(d)
+        return 3
+    2
+
+// The magnitudes of two numbers compared, signs ignored: -1, 0 or 1.
+//
+// An infinity is above every finite number, a zero below every
+// non-zero one, and otherwise the adjusted exponents decide first and
+// the coefficients, the shorter one padded on the right with the zeros
+// it does not have, break the tie.
+fn dp_cmp_magnitude(left: Decimal, right: Decimal) -> Int
+    let li = decnum.is_infinite(left)
+    let ri = decnum.is_infinite(right)
+    if li or ri
+        if li and ri
+            return 0
+        if li
+            return 1
+        return -1
+    let lz = decnum.dn_is_zero(left.digits)
+    let rz = decnum.dn_is_zero(right.digits)
+    if lz or rz
+        if lz and rz
+            return 0
+        if lz
+            return -1
+        return 1
+    let na = list.len(left.digits)
+    let nb = list.len(right.digits)
+    let la = left.exponent + na - 1
+    let lb = right.exponent + nb - 1
+    if la != lb
+        if la < lb
+            return -1
+        return 1
+    var n = na
+    if nb > n
+        n = nb
+    var i = 0
+    while i < n
+        var da = 0
+        if i < na
+            da = left.digits[i]
+        var db = 0
+        if i < nb
+            db = right.digits[i]
+        if da != db
+            if da < db
+                return -1
+            return 1
+        i = i + 1
+    0
+
+// The total order: -1, 0 or 1, on every pair, and never a NaN.
+//
+// The sign separates first — a negative number is below every
+// non-negative one — and within one sign the kinds rank as `dp_kind`
+// numbers them.  Two finite numbers of equal magnitude are ordered by
+// exponent, the larger exponent below for a positive pair, which is
+// what puts `1.0` before `1.00`; two NaNs of one kind are separated by
+// their payload.  `ignore_sign` is the magnitude form, which reads
+// both signs as if they were 0.
+fn dp_total(left: Decimal, right: Decimal, ignore_sign: Bool) -> Int
+    var ls = left.sign
+    var rs = right.sign
+    if ignore_sign
+        ls = 0
+        rs = 0
+    if ls != rs
+        if ls == 1
+            return -1
+        return 1
+    let kl = dp_kind(left)
+    let kr = dp_kind(right)
+    var c = 0
+    if kl != kr
+        if kl < kr
+            c = -1
+        else
+            c = 1
+    elif kl >= 2
+        c = decnum.dn_cmp(left.digits, right.digits)
+    else
+        c = dp_cmp_magnitude(left, right)
+        if c == 0 and kl == 0
+            if left.exponent > right.exponent
+                c = -1
+            elif left.exponent < right.exponent
+                c = 1
+    if ls == 1
+        return 0 - c
+    c
+
+// The numerical comparison: -1, 0 or 1, with `-0` equal to `0` and
+// `1.0` equal to `1.00`.  Neither operand may be a NaN — the callers
+// send those to `dc_nan_two` first.
+fn dp_cmp_numeric(left: Decimal, right: Decimal) -> Int
+    let li = decnum.is_infinite(left)
+    let ri = decnum.is_infinite(right)
+    if li or ri
+        if li and ri
+            if left.sign == right.sign
+                return 0
+            if left.sign == 1
+                return -1
+            return 1
+        if li
+            if left.sign == 1
+                return -1
+            return 1
+        if right.sign == 1
+            return 1
+        return -1
+    let lz = decnum.dn_is_zero(left.digits)
+    let rz = decnum.dn_is_zero(right.digits)
+    if lz and rz
+        return 0
+    if left.sign != right.sign
+        if left.sign == 1
+            return -1
+        return 1
+    let c = dp_cmp_magnitude(left, right)
+    if left.sign == 1
+        return 0 - c
+    c
+
+// A comparison's answer as the number the specification says it is:
+// `-1`, `0` or `1`.
+fn dp_number(c: Int) -> Decimal
+    if c == 0
+        return decnum.zero()
+    var s = 0
+    if c < 0
+        s = 1
+    Decimal { sign: s, digits: [1], exponent: 0, special: DecFinite }
+
+// Whether a comparison's answer means the left operand wins.
+fn dp_takes_left(c: Int, want_max: Bool) -> Bool
+    if want_max
+        return c > 0
+    c < 0
+
+// Which operand `min`, `max` and their magnitude forms choose.
+//
+// The comparison is numerical, and equal values are separated by the
+// specification's tie-break: a differing sign first — the negative one
+// for a minimum, the positive one for a maximum — and then the
+// exponent, the smaller one winning for a positive pair and the larger
+// one for a negative pair.  `by_magnitude` compares the magnitudes as
+// if both signs were 0, and when those are equal too the choice is the
+// plain one, which is what the specification says the magnitude forms
+// fall back to.
+fn dp_choose(left: Decimal, right: Decimal, want_max: Bool, by_magnitude: Bool) -> Decimal
+    if by_magnitude
+        let m = dp_cmp_magnitude(left, right)
+        if m != 0
+            if dp_takes_left(m, want_max)
+                return left
+            return right
+    let c = dp_cmp_numeric(left, right)
+    if c != 0
+        if dp_takes_left(c, want_max)
+            return left
+        return right
+    if left.sign != right.sign
+        // the values are equal and the signs are not, so both are
+        // zeros: a minimum keeps the negative one and a maximum the
+        // positive one
+        var take_left = left.sign == 1
+        if want_max
+            take_left = left.sign == 0
+        if take_left
+            return left
+        return right
+    // equal values and one sign: the exponent decides, and the larger
+    // exponent wins a maximum of a positive pair or a minimum of a
+    // negative one
+    var larger_wins = want_max
+    if left.sign == 1
+        larger_wins = not want_max
+    var take_left = left.exponent < right.exponent
+    if larger_wins
+        take_left = left.exponent > right.exponent
+    if take_left
+        return left
+    right
+
+// The chosen operand as the answer: the same as `plus` would answer,
+// except that the sign of a zero does not change.  An infinity has
+// nothing to round; a finite number goes through the context.
+fn dp_rounded(ctx: DecContext, d: Decimal, op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_infinite(d)
+        return Ok(deccontext.exact(d))
+    deccontext.dc_finalize(ctx, d.sign, d.digits, d.exponent, op)
+
+// The shared body of the four extremum operations: the NaN rule, the
+// choice, and the context.
+//
+// A signalling NaN goes the general way, which raises invalid
+// operation.  A quiet NaN beside a number gives the number — which is
+// what makes a reduction over a column with a missing value answer
+// something — and two NaNs give a NaN.
+fn dp_extreme(ctx: DecContext, left: Decimal, right: Decimal, want_max: Bool, by_magnitude: Bool,
+              op: Str) -> Result<DecOutcome, DecFault>
+    if decnum.is_signaling_nan(left) or decnum.is_signaling_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, op)
+    if decnum.is_nan(left) and decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, op)
+    if decnum.is_nan(left)
+        return dp_rounded(ctx, right, op)
+    if decnum.is_nan(right)
+        return dp_rounded(ctx, left, op)
+    dp_rounded(ctx, dp_choose(left, right, want_max, by_magnitude), op)
+
 // The arithmetic comparison: `-1`, `0`, `1`, or a NaN when either
 // operand is a NaN.
 //
@@ -54,7 +281,9 @@
 //         Err(e) => println(e.message())
 // ```
 pub fn compare(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.compare")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        return deccontext.dc_nan_two(ctx, left, right, "compare")
+    Ok(deccontext.exact(dp_number(dp_cmp_numeric(left, right))))
 
 // `compare`, but a quiet NaN operand raises invalid-operation instead
 // of answering a NaN.
@@ -75,7 +304,14 @@ pub fn compare(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutc
 // ```
 pub fn compare_signal(ctx: DecContext, left: Decimal,
                       right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.compare_signal")
+    if decnum.is_nan(left) or decnum.is_nan(right)
+        if decnum.is_signaling_nan(left) or decnum.is_signaling_nan(right)
+            return deccontext.dc_nan_two(ctx, left, right, "compare-signal")
+        // a quiet NaN is treated as though it were a signalling one,
+        // which is what makes this the call a caller uses where a NaN
+        // reaching the comparison is a bug and not a value
+        return deccontext.dc_invalid(ctx, "compare-signal of a quiet NaN")
+    Ok(deccontext.exact(dp_number(dp_cmp_numeric(left, right))))
 
 // The specification's TOTAL ORDER: `-1`, `0` or `1`, on every pair.
 //
@@ -92,7 +328,7 @@ pub fn compare_signal(ctx: DecContext, left: Decimal,
 //     println("${deccompare.compare_total(decnum.zero(), decnum.quiet_nan())}")   // -1
 // ```
 pub fn compare_total(left: Decimal, right: Decimal) -> Int
-    todo("decimal-nv.deccompare.compare_total")
+    dp_total(left, right, false)
 
 // The total order on the magnitudes: `compare_total` of the two
 // numbers with their signs cleared.
@@ -108,7 +344,7 @@ pub fn compare_total(left: Decimal, right: Decimal) -> Int
 //     println("${deccompare.compare_total_magnitude(decarith.copy_negate(decnum.one()), decnum.one())}")   // 0
 // ```
 pub fn compare_total_magnitude(left: Decimal, right: Decimal) -> Int
-    todo("decimal-nv.deccompare.compare_total_magnitude")
+    dp_total(left, right, true)
 
 // Whether the two numbers have the same exponent.
 //
@@ -126,7 +362,11 @@ pub fn compare_total_magnitude(left: Decimal, right: Decimal) -> Int
 //     println("${deccompare.same_quantum(decnum.zero(), decnum.one())}")   // true
 // ```
 pub fn same_quantum(left: Decimal, right: Decimal) -> Bool
-    todo("decimal-nv.deccompare.same_quantum")
+    if decnum.is_finite(left) and decnum.is_finite(right)
+        return left.exponent == right.exponent
+    if decnum.is_nan(left) and decnum.is_nan(right)
+        return true
+    decnum.is_infinite(left) and decnum.is_infinite(right)
 
 // The smaller of two numbers, rounded to the context.
 //
@@ -149,7 +389,7 @@ pub fn same_quantum(left: Decimal, right: Decimal) -> Bool
 //         Err(e) => println(e.message())
 // ```
 pub fn min(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.min")
+    dp_extreme(ctx, left, right, false, false, "min")
 
 // The larger of two numbers, rounded to the context: the
 // specification's `max`, with the same NaN rule as `min`.
@@ -166,7 +406,7 @@ pub fn min(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome,
 //         Err(e) => println(e.message())
 // ```
 pub fn max(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.max")
+    dp_extreme(ctx, left, right, true, false, "max")
 
 // `min` on the magnitudes: the specification's `min-magnitude`.
 //
@@ -187,7 +427,7 @@ pub fn max(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome,
 //         Err(e) => println(e.message())
 // ```
 pub fn min_magnitude(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.min_magnitude")
+    dp_extreme(ctx, left, right, false, true, "min-magnitude")
 
 // `max` on the magnitudes: the specification's `max-magnitude`.
 //
@@ -205,4 +445,4 @@ pub fn min_magnitude(ctx: DecContext, left: Decimal, right: Decimal) -> Result<D
 //         Err(e) => println(e.message())
 // ```
 pub fn max_magnitude(ctx: DecContext, left: Decimal, right: Decimal) -> Result<DecOutcome, DecFault>
-    todo("decimal-nv.deccompare.max_magnitude")
+    dp_extreme(ctx, left, right, true, true, "max-magnitude")

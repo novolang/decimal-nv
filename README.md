@@ -8,12 +8,6 @@ implements the
 which is the arithmetic IEEE 754-2008 added to the standard as its
 decimal formats, for novo-lang.
 
-**Status: NOT IMPLEMENTED — interface only.** Every function is
-declared with its full signature, but every body is a `todo()` that
-panics when called. The package is published so its design can be
-reviewed and depended on before it is implemented. Version 0.1.0 will
-be the first working release.
-
 ## What it is
 
 A **decimal number** is three things: a sign, an integer
@@ -90,10 +84,10 @@ fn main() [io]
                         Ok(line) => println(dectext.to_sci_string(line.value))   // 59.97
 ```
 
-Build and test with `novo pkg build` and `novo test`. Today `novo test`
-fails on purpose: every test reaches a
-`not implemented: decimal-nv.<module>.<fn>` panic. The tests are the
-specification the implementation will have to satisfy.
+Build and test with `novo pkg build` and `novo test`. The suites under
+`tests/` are the specification the implementation had to satisfy: each
+reference value in them is one of its own worked examples, or one of
+the binary-float facts below.
 
 ## What the package contains
 
@@ -211,27 +205,20 @@ operands is one.
 
 ## Tests
 
-The suite is written against the signatures and is red by
-construction: every assertion reaches a `todo()`. Its reference values
-are the General Decimal Arithmetic Specification's own worked examples,
-section by section — `to-number`, `to-scientific-string`,
-`to-engineering-string`, `compare-total`, `same-quantum`, `quantize`
-and the arithmetic operations — plus the three cases the package exists
-for: `0.1 + 0.2` is exactly `0.3`, `1.10 * 1.10` is `1.2100` with the
-scale intact, and the binary64 value nearest `0.1` is a 55-digit
-decimal.
+One suite per module. Their reference values are the General Decimal
+Arithmetic Specification's own worked examples, section by section —
+`to-number`, `to-scientific-string`, `to-engineering-string`,
+`compare-total`, `same-quantum`, `quantize` and the arithmetic
+operations — plus the three cases the package exists for: `0.1 + 0.2`
+is exactly `0.3`, `1.10 * 1.10` is `1.2100` with the scale intact, and
+the binary64 value nearest `0.1` is a 55-digit decimal.
 
-## Implementation status
-
-| Module | Declared | Implemented |
-| --- | --- | --- |
-| `decfault` | 12 variants, `message` | no |
-| `deccontext` | 17 functions | no |
-| `decnum` | 20 functions | no |
-| `dectext` | 6 functions | no |
-| `decarith` | 22 functions | no |
-| `deccompare` | 9 functions | no |
-| `decconv` | 7 functions | no |
+`tests/decimal_edge_tests.nv` is the supplementary suite, and it asks
+the question a rounding mode exists to answer: it takes a tie — `2.5`
+and `-2.5`, and the tie whose whole coefficient is fractional, `0.5` —
+through all eight rounding modes, on both of the code paths that settle
+one, and asserts the value each mode answers as well as the flags a
+tie raises.
 
 ## Licence
 

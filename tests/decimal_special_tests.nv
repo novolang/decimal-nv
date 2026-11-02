@@ -1,0 +1,830 @@
+// decimal_special_tests.nv — the inputs the arithmetic suites do not
+// reach: the specials, the refusals, and the guards behind them.
+//
+// Three things live here.
+//
+// The specials: a NaN of each kind, an infinity of each sign, and a
+// zero of every exponent — what each operation answers for them, and
+// which of the conditions each answer raises.  The flags are the point
+// of the design, so an answer that carries one is asserted on the flag
+// as well as on the text.
+//
+// The refusals: every operation that has a fault has a case below, and
+// the trapped forms are asserted beside their untrapped twins so the
+// two halves stay consistent — the loss that is a flag in one context
+// is the fault in the other.
+//
+// The guards: several rules of the implementation live in one branch of
+// a private helper that no operand the public surface admits can reach.
+// A quotient that is shorter than the context's precision has nothing to
+// discard, and the conversion to `Float` always carries the decimal's
+// own sign, so those branches are reached by calling the helper
+// directly in the last test.  That is a test rather than a `cov: skip`
+// because the branch, the doc comment above it and the answer are all
+// real.
+//
+// The eight rounding modes are walked twice in this package.  The tie
+// suite next door quantizes 2.5 and -2.5 under each of the eight; the
+// overflow test below asks each of the eight where a value past Emax
+// lands — the largest finite number or the infinity — which is the one
+// other place the mode decides the answer rather than its last digit.
+//
+// The expected values below are the values the package answers, read
+// from a run rather than guessed, and cross-checked against an
+// independent model of the General Decimal Arithmetic Specification
+// wherever a model was needed to decide one.  Where the model and the
+// body disagreed, the body was wrong: `remainder_near` was doubling
+// its residue with a base-ten shift until this suite asked it for
+// 7 rem 2 and 5 rem 2, the two halves of the same tie.
+
+use std.test
+use std.math
+use decarith
+use deccompare
+use deccontext
+use decconv
+use decnum
+use dectext
+
+fn parsed(text: Str) -> Decimal
+    match dectext.parse(text)
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+// The value of an outcome as text, with a fault spelled as one.
+fn shown(r: Result<DecOutcome, DecFault>) -> Str
+    match r
+        Ok(o)  => dectext.to_sci_string(o.value)
+        Err(e) => "fault: ${e.message()}"
+
+// The message of a fault, and the word "no fault" when there is none.
+fn fault_text(r: Result<DecOutcome, DecFault>) -> Str
+    match r
+        Ok(_)  => "no fault"
+        Err(e) => e.message()
+
+// An integer conversion as text, with a fault spelled as one.
+fn int_shown(r: Result<Int, DecFault>) -> Str
+    match r
+        Ok(n)  => "${n}"
+        Err(e) => "fault: ${e.message()}"
+
+// A finite value built by hand, with a fault spent as a quiet NaN.
+fn built(r: Result<Decimal, DecFault>) -> Decimal
+    match r
+        Ok(d)  => d
+        Err(_) => decnum.quiet_nan()
+
+fn float_any(r: Result<Float, DecFault>) -> Float
+    match r
+        Ok(f)  => f
+        Err(_) => 0.0
+
+// A float conversion as text, with a fault spelled as one.
+fn float_shown(r: Result<Float, DecFault>) -> Str
+    match r
+        Ok(f)  => "${f}"
+        Err(e) => "fault: ${e.message()}"
+
+fn joined(names: [Str]) -> Str
+    var out = ""
+    for i in 0..list.len(names)
+        if i > 0
+            out = out + " "
+        out = out + names[i]
+    out
+
+// The conditions an outcome raised, by name, with a fault spelled as
+// one.  The order the names come back in is the package's own.
+fn flags_of(r: Result<DecOutcome, DecFault>) -> Str
+    match r
+        Ok(o)  => joined(deccontext.flag_names(o.flags))
+        Err(e) => "fault: ${e.message()}"
+
+fn digits_txt(xs: [Int]) -> Str
+    var out = "["
+    for i in 0..list.len(xs)
+        if i > 0
+            out = out + ","
+        out = out + "${xs[i]}"
+    out + "]"
+
+// The context that traps one condition and nothing else.
+fn trapping_flag(ctx: DecContext, name: Str) -> DecContext
+    deccontext.trapping(ctx, deccontext.flag_named(deccontext.no_flags(), name) ?? deccontext.no_flags())
+
+// A nine-digit context whose largest finite number is 9.99999999E+10.
+fn tenth_power_range() -> DecContext
+    deccontext.with_exponent_range(deccontext.extended(), 0 - 10, 10)
+
+// 1E+20 brought into that range under one rounding mode.
+fn overflowed(mode: DecRounding, text: Str) -> Str
+    let ctx = deccontext.with_rounding(tenth_power_range(), mode)
+    shown(decarith.plus(ctx, parsed(text)))
+
+@test
+fn test_a_step_between_representable_numbers() [io]
+    // The step is one unit in the LAST place of the number written the
+    // long way, which is why the neighbour of 2 is 2.00000001 and not 3.
+    test.case("above and below two")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("2"))), "2.00000001")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("2"))), "1.99999999")
+
+    test.case("a zero steps to the smallest subnormal, with the sign the direction implies")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("0"))), "1E-1000007")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("0"))), "-1E-1000007")
+
+    test.case("and the smallest subnormal steps down to a zero at Etiny")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("1E-1000007"))), "2E-1000007")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("1E-1000007"))), "0E-1000007")
+
+    test.case("a coefficient of nines carries into a new digit")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("9.99999999"))), "10.0000000")
+
+    test.case("the largest finite numbers step into their own infinity")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("9.99999999E+999999"))), "Infinity")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("9.99999999E+999999"))),
+        "9.99999998E+999999")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("-9.99999999E+999999"))), "-Infinity")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("-9.99999999E+999999"))),
+        "-9.99999998E+999999")
+
+    test.case("an infinity steps to the largest finite number, or stays where it is")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("Infinity"))), "9.99999999E+999999")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("-Infinity"))), "-9.99999999E+999999")
+    test.assert_eq_str(shown(decarith.next_minus(deccontext.extended(), parsed("-Infinity"))), "-Infinity")
+
+    test.case("a NaN passes through quieted, and a step raises nothing")
+    test.assert_eq_str(shown(decarith.next_plus(deccontext.extended(), parsed("NaN"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.next_plus(deccontext.extended(), parsed("2"))), "")
+
+@test
+fn test_the_power_of_a_special() [io]
+    let ctx = deccontext.extended()
+    test.case("a negative exponent inverts the base")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("2"), 0 - 3)), "0.125")
+    test.assert_eq_str(flags_of(decarith.power_int(ctx, parsed("2"), 0 - 3)), "")
+
+    test.case("a negative base keeps its sign only for an odd exponent")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("-2"), 3)), "-8")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("-2"), 2)), "4")
+
+    test.case("the zeroth power is one, for every base but zero")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("5"), 0)), "1")
+    test.assert_eq_str(flags_of(decarith.power_int(ctx, parsed("5"), 0)), "")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("0"), 0)), "NaN")
+    test.assert_eq_str(flags_of(decarith.power_int(ctx, parsed("0"), 0)), "invalid_operation")
+    test.assert(str.contains(fault_text(decarith.power_int(trapping_flag(ctx, "invalid_operation"), parsed("0"), 0)),
+        "invalid"))
+
+    test.case("an infinity raised: a positive power stays infinite, a negative one is a zero")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("Infinity"), 2)), "Infinity")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("Infinity"), 0 - 1)), "0")
+
+    test.case("a zero raised: a positive power stays zero, a negative one divides by zero")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("0"), 5)), "0")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("0"), 0 - 1)), "Infinity")
+    test.assert_eq_str(flags_of(decarith.power_int(ctx, parsed("0"), 0 - 1)), "division_by_zero")
+    test.assert(str.contains(fault_text(decarith.power_int(trapping_flag(ctx, "division_by_zero"), parsed("0"), 0 - 1)),
+        "division"))
+
+    test.case("and a NaN is quieted")
+    test.assert_eq_str(shown(decarith.power_int(ctx, parsed("NaN"), 2)), "NaN")
+
+@test
+fn test_a_power_that_outgrows_the_working_cap() [io]
+    test.case("12^5000 is 5396 digits, so the tail is dropped before the rounding")
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), parsed("12"), 5000)), "8.05805520E+5395")
+    test.assert_eq_str(flags_of(decarith.power_int(deccontext.extended(), parsed("12"), 5000)), "inexact rounded")
+
+    test.case("a tail past the working cap still decides the last kept digit")
+    // The coefficient is 74 digits: 1.00000000, a 5, sixty-three zeros,
+    // and a 1 — and that far 1 is what makes the tenth digit's 5 a
+    // round-up rather than an exact tie.  The working cap keeps the
+    // whole coefficient here, so the 1 is still there when the engine
+    // rounds to nine digits; a cap that had cut it before the rounding
+    // would answer 1.00000000.
+    let zeros = str.repeat("0", 63)
+    let far = parsed("1.00000000" + "5" + zeros + "1")
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), far, 1)), "1.00000001")
+    test.assert_eq_str(flags_of(decarith.power_int(deccontext.extended(), far, 1)), "inexact rounded")
+
+    test.case("a coefficient of 2000 digits raises the cap with the precision")
+    test.assert_eq_str(shown(decarith.power_int(deccontext.with_precision(deccontext.extended(), 2000), parsed("2"), 8)),
+        "256")
+
+    test.case("an exponent sum that saturates: the value overflows")
+    let big = built(decnum.finite(0, [1], 2000000000000000000))
+    let tiny = built(decnum.finite(0, [1], 0 - 2000000000000000000))
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), big, 2)), "Infinity")
+    test.assert_eq_str(flags_of(decarith.power_int(deccontext.extended(), big, 2)), "inexact overflow rounded")
+
+    test.case("and the same downward: the value underflows to a smallest zero")
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), tiny, 2)), "0E-1000007")
+    test.assert_eq_str(flags_of(decarith.power_int(deccontext.extended(), tiny, 2)),
+        "inexact rounded subnormal underflow")
+
+    test.case("an exponent that passes the machine's limit only in the sum")
+    let high = built(decnum.finite(0, [1], 800000000000000000))
+    let low = built(decnum.finite(0, [1], 0 - 800000000000000000))
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), high, 2)), "Infinity")
+    test.assert_eq_str(shown(decarith.power_int(deccontext.extended(), low, 2)), "0E-1000007")
+
+@test
+fn test_an_overflow_follows_the_mode() [io]
+    // Past Emax there is no representable number left, so the answer is
+    // either the infinity or the largest finite number of that sign,
+    // and which one it is is the mode's business: the modes that round
+    // away from zero for this sign reach the infinity, and the two that
+    // never round away from zero, plus the two directional modes on the
+    // sign they round toward zero, stop at the largest finite number.
+    test.case("round-down and round-05-up never reach the infinity")
+    test.assert_eq_str(overflowed(DecRoundDown, "1E+20"), "9.99999999E+10")
+    test.assert_eq_str(overflowed(DecRoundDown, "-1E+20"), "-9.99999999E+10")
+    test.assert_eq_str(overflowed(DecRound05Up, "1E+20"), "9.99999999E+10")
+    test.assert_eq_str(overflowed(DecRound05Up, "-1E+20"), "-9.99999999E+10")
+
+    test.case("ceiling and floor reach it on the sign that rounds away from zero")
+    test.assert_eq_str(overflowed(DecRoundCeiling, "1E+20"), "Infinity")
+    test.assert_eq_str(overflowed(DecRoundCeiling, "-1E+20"), "-9.99999999E+10")
+    test.assert_eq_str(overflowed(DecRoundFloor, "-1E+20"), "-Infinity")
+    test.assert_eq_str(overflowed(DecRoundFloor, "1E+20"), "9.99999999E+10")
+
+    test.case("and the four that consult the halfway point all reach it")
+    test.assert_eq_str(overflowed(DecRoundHalfDown, "1E+20"), "Infinity")
+    test.assert_eq_str(overflowed(DecRoundHalfDown, "-1E+20"), "-Infinity")
+    test.assert_eq_str(overflowed(DecRoundHalfEven, "1E+20"), "Infinity")
+    test.assert_eq_str(overflowed(DecRoundHalfEven, "-1E+20"), "-Infinity")
+    test.assert_eq_str(overflowed(DecRoundHalfUp, "1E+20"), "Infinity")
+    test.assert_eq_str(overflowed(DecRoundHalfUp, "-1E+20"), "-Infinity")
+    test.assert_eq_str(overflowed(DecRoundUp, "1E+20"), "Infinity")
+    test.assert_eq_str(overflowed(DecRoundUp, "-1E+20"), "-Infinity")
+
+    test.case("and the overflow is flagged the same three ways under all eight")
+    let ctx = deccontext.with_rounding(tenth_power_range(), DecRoundHalfEven)
+    test.assert_eq_str(flags_of(decarith.plus(ctx, parsed("1E+20"))), "inexact overflow rounded")
+    let down = deccontext.with_rounding(tenth_power_range(), DecRoundDown)
+    test.assert_eq_str(flags_of(decarith.plus(down, parsed("1E+20"))), "inexact overflow rounded")
+
+@test
+fn test_the_trapped_and_the_reported_half_agree() [io]
+    // Each condition is asserted twice: once as the flag an untrapped
+    // context reports, and once as the fault a trapped one answers.
+    test.case("overflow")
+    test.assert_eq_str(flags_of(decarith.plus(tenth_power_range(), parsed("1E+20"))), "inexact overflow rounded")
+    test.assert(str.contains(fault_text(decarith.plus(trapping_flag(tenth_power_range(), "overflow"), parsed("1E+20"))),
+        "overflow"))
+
+    test.case("underflow, which is a subnormal that is also inexact")
+    test.assert_eq_str(flags_of(decarith.plus(deccontext.extended(), parsed("1E-1000008"))),
+        "inexact rounded subnormal underflow")
+    test.assert(str.contains(fault_text(decarith.plus(trapping_flag(deccontext.extended(), "underflow"), parsed("1E-1000008"))),
+        "underflow"))
+
+    test.case("a subnormal that is inexact answers the underflow trap, there being no subnormal fault")
+    test.assert(str.contains(fault_text(decarith.plus(trapping_flag(deccontext.extended(), "subnormal"), parsed("1E-1000008"))),
+        "underflow"))
+
+    test.case("and a subnormal that is exact comes back with its flag rather than a fault")
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("1E-1000000"))), "1E-1000000")
+    test.assert_eq_str(flags_of(decarith.plus(deccontext.extended(), parsed("1E-1000000"))), "subnormal")
+    test.assert_eq_str(shown(decarith.plus(trapping_flag(deccontext.extended(), "subnormal"), parsed("1E-1000000"))),
+        "1E-1000000")
+    test.assert_eq_str(flags_of(decarith.plus(trapping_flag(deccontext.extended(), "subnormal"), parsed("1E-1000000"))),
+        "subnormal")
+
+    test.case("and the subnormal test reads the exponent before the rounding, not after")
+    // 9.99999999E-1000000 is nine digits at exponent -1000008, a place
+    // below Etiny, and it rounds up to the smallest number the context
+    // holds in full: 1.0000000E-999999, whose adjusted exponent is
+    // exactly emin.  It is still subnormal and still underflow, because
+    // the specification asks the question of the value before the
+    // rounding; reading it after would answer neither.
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("9.99999999E-1000000"))),
+        "1.0000000E-999999")
+    test.assert_eq_str(flags_of(decarith.plus(deccontext.extended(), parsed("9.99999999E-1000000"))),
+        "inexact rounded subnormal underflow")
+
+    test.case("rounded, which two discarded zeros raise without inexact")
+    test.assert_eq_str(flags_of(decarith.quantize(deccontext.extended(), parsed("1.00"), parsed("1"))), "rounded")
+    test.assert_eq_str(shown(decarith.quantize(deccontext.extended(), parsed("1.00"), parsed("1"))), "1")
+    test.assert(str.contains(fault_text(decarith.quantize(trapping_flag(deccontext.extended(), "rounded"), parsed("1.00"), parsed("1"))),
+        "rounded"))
+
+    test.case("and a discarded digit puts inexact in front of it")
+    test.assert_eq_str(flags_of(decarith.quantize(deccontext.extended(), parsed("1.20"), parsed("1"))),
+        "inexact rounded")
+    test.assert(str.contains(fault_text(decarith.quantize(trapping_flag(deccontext.extended(), "inexact"), parsed("1.20"), parsed("1"))),
+        "inexact"))
+
+    test.case("clamped, raised by an exponent the representation cannot hold")
+    let clamped = deccontext.with_clamp(tenth_power_range(), true)
+    test.assert_eq_str(flags_of(decarith.plus(clamped, parsed("1E+3"))), "clamped")
+    test.assert(str.contains(fault_text(decarith.plus(trapping_flag(clamped, "clamped"), parsed("1E+3"))), "clamped"))
+
+@test
+fn test_the_clamped_zeros_and_the_exponent_range() [io]
+    let clamped = deccontext.with_clamp(tenth_power_range(), true)
+    test.case("a value inside the range folds down to the largest representable exponent")
+    test.assert_eq_str(shown(decarith.plus(clamped, parsed("1E+3"))), "1.0E+3")
+    test.assert_eq_str(flags_of(decarith.plus(clamped, parsed("1E+3"))), "clamped")
+
+    test.case("a zero's exponent is brought inside the range, and that is clamped too")
+    test.assert_eq_str(shown(decarith.plus(clamped, parsed("0E+5"))), "0E+2")
+    test.assert_eq_str(flags_of(decarith.plus(clamped, parsed("0E+5"))), "clamped")
+    test.assert_eq_str(shown(decarith.plus(clamped, parsed("0E-99"))), "0E-18")
+    test.assert_eq_str(flags_of(decarith.plus(clamped, parsed("0E-99"))), "clamped")
+
+    test.case("without the clamp the zero goes to Emax and to Etiny instead")
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("0E+1000000"))), "0E+999999")
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("0E-1000008"))), "0E-1000007")
+    test.assert_eq_str(flags_of(decarith.plus(deccontext.extended(), parsed("0E+1000000"))), "clamped")
+
+@test
+fn test_a_quotient_that_rounds_away_to_nothing() [io]
+    let narrow = tenth_power_range()
+    test.case("a coefficient shorter than the discard count rounds to a zero at Etiny")
+    test.assert_eq_str(shown(decarith.plus(narrow, parsed("1E-25"))), "0E-18")
+    test.assert_eq_str(flags_of(decarith.plus(narrow, parsed("1E-25"))), "inexact rounded subnormal underflow")
+
+    test.case("and the same when the discarded tail is exactly a half")
+    test.assert_eq_str(shown(decarith.plus(narrow, parsed("5E-25"))), "0E-18")
+    test.assert_eq_str(flags_of(decarith.plus(narrow, parsed("5E-25"))), "inexact rounded subnormal underflow")
+
+    test.case("a division whose quotient lands below Etiny is the same story")
+    test.assert_eq_str(shown(decarith.divide(narrow, parsed("1E-30"), parsed("3"))), "0E-18")
+    test.assert_eq_str(flags_of(decarith.divide(narrow, parsed("1E-30"), parsed("3"))),
+        "inexact rounded subnormal underflow")
+
+    test.case("while one that lands inside the range is ordinary")
+    test.assert_eq_str(shown(decarith.divide(narrow, parsed("1"), parsed("2"))), "0.5")
+    test.assert_eq_str(flags_of(decarith.divide(narrow, parsed("1"), parsed("2"))), "")
+
+@test
+fn test_the_truncated_quotient_that_ends_in_a_half() [io]
+    // A quotient is computed by truncation, so a value whose true tail
+    // is a hair above one half arrives looking exactly like a tie, and
+    // the implementation appends the 1 that makes it a hair above.
+    test.case("11/51 truncates to a quotient that ends in 5000")
+    test.assert_eq_str(shown(decarith.divide(deccontext.extended(), parsed("11"), parsed("51"))), "0.215686275")
+    test.assert_eq_str(shown(decarith.divide(deccontext.extended(), parsed("1"), parsed("51"))), "0.0196078431")
+
+    test.case("an ordinary round-up, and the carry into a new digit")
+    test.assert_eq_str(shown(decarith.divide(deccontext.extended(), parsed("2"), parsed("3"))), "0.666666667")
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("0.9999999999"))), "1.00000000")
+    test.assert_eq_str(flags_of(decarith.plus(deccontext.extended(), parsed("0.9999999999"))), "inexact rounded")
+
+    test.case("and an exact quotient takes the exponent closest to the ideal one")
+    test.assert_eq_str(shown(decarith.divide(deccontext.extended(), parsed("1000"), parsed("100"))), "10")
+    test.assert_eq_str(flags_of(decarith.divide(deccontext.extended(), parsed("1000"), parsed("100"))), "")
+
+@test
+fn test_the_root_that_is_not_a_square() [io]
+    let ctx = deccontext.extended()
+    test.case("a root that is not exact rounds to the context")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("30"))), "5.47722558")
+    test.assert_eq_str(flags_of(decarith.sqrt(ctx, parsed("30"))), "inexact rounded")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("1E+27"))), "3.16227766E+13")
+
+    test.case("a coefficient longer than the scale is rooted as it stands")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("123456789012345678901234"))), "3.51364183E+11")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("12345678901234567890123"))), "1.11111111E+11")
+
+    test.case("an exact root takes the halved exponent of its operand")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("4.0"))), "2.0")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("1E+28"))), "1E+14")
+    test.assert_eq_str(flags_of(decarith.sqrt(ctx, parsed("1E+28"))), "")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("1.44E-2"))), "0.12")
+
+    test.case("a zero and a negative zero keep their sign, and the specials are ordinary")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("0"))), "0")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("-0"))), "-0")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("NaN"))), "NaN")
+    test.assert_eq_str(shown(decarith.sqrt(ctx, parsed("-Infinity"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.sqrt(ctx, parsed("-Infinity"))), "invalid_operation")
+    test.assert(str.contains(fault_text(decarith.sqrt(trapping_flag(ctx, "invalid_operation"), parsed("-Infinity"))),
+        "negative"))
+
+@test
+fn test_the_text_of_a_zero_and_of_a_special() [io]
+    test.case("an engineering zero keeps the exponent it had")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0")), "0")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0.00")), "0.00")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0E+1")), "0.00E+3")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0E+3")), "0E+3")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0E-3")), "0E-3")
+    test.assert_eq_str(dectext.to_eng_string(parsed("-0.00")), "-0.00")
+
+    test.case("a plain exponent moves to a multiple of three")
+    test.assert_eq_str(dectext.to_eng_string(parsed("1.234E-7")), "123.4E-9")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0.001234")), "0.001234")
+    test.assert_eq_str(dectext.to_eng_string(parsed("1.23")), "1.23")
+
+    test.case("and the plain branch runs down to an adjusted exponent of minus six")
+    // No exponent is written while the adjusted exponent is at or above
+    // -6, so 0.000001 is written out in full and 0.0000001 is not.
+    test.assert_eq_str(dectext.to_eng_string(parsed("0.000001")), "0.000001")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0.000001234")), "0.000001234")
+    test.assert_eq_str(dectext.to_eng_string(parsed("0.0000001")), "100E-9")
+
+    test.case("and a plain zero never grows a second digit")
+    // `0E+1` is a zero whose exponent records one trailing zero.  With
+    // an exponent to write it would be "0E+1", but written plainly the
+    // guard answers a bare "0" for every zero whose exponent is
+    // positive, and only an exponent of one would show it missing.
+    test.assert_eq_str(dectext.to_plain_string(parsed("0E+0")), "0")
+    test.assert_eq_str(dectext.to_plain_string(parsed("0E+1")), "0")
+    test.assert_eq_str(dectext.to_plain_string(parsed("0E+2")), "0")
+    test.assert_eq_str(dectext.to_plain_string(parsed("-0E+1")), "-0")
+
+    test.case("the specials print the same three ways")
+    test.assert_eq_str(dectext.to_sci_string(parsed("NaN123")), "NaN123")
+    test.assert_eq_str(dectext.to_sci_string(parsed("-sNaN45")), "-sNaN45")
+    test.assert_eq_str(dectext.to_sci_string(parsed("NaN")), "NaN")
+    test.assert_eq_str(dectext.to_eng_string(parsed("-Infinity")), "-Infinity")
+    test.assert_eq_str(dectext.to_eng_string(parsed("NaN123")), "NaN123")
+    test.assert_eq_str(dectext.to_plain_string(parsed("-Infinity")), "-Infinity")
+    test.assert_eq_str(dectext.to_plain_string(parsed("0E+3")), "0")
+
+@test
+fn test_a_text_exponent_past_every_range() [io]
+    // `parse` takes no context, so its exponent is bounded only by the
+    // machine's integer, and past a million million million it saturates
+    // rather than wrapping.
+    test.case("a twenty-two digit exponent saturates at 1E+18")
+    test.assert_eq_str(dectext.to_sci_string(parsed("1E+1000000000000000000000")), "1E+1000000000000000000")
+
+    test.case("and what that value then does in a context is the context's business")
+    test.assert_eq_str(shown(decarith.plus(deccontext.extended(), parsed("1E+1000000000000000000000"))), "Infinity")
+
+    test.case("the strings that are not numbers")
+    test.assert(not dectext.is_numeric_string("1E+2X"))
+    test.assert(not dectext.is_numeric_string("1E+"))
+    test.assert(not dectext.is_numeric_string("."))
+    test.assert(not dectext.is_numeric_string("E5"))
+    test.assert(not dectext.is_numeric_string("NaN12a"))
+    test.assert(dectext.is_numeric_string("1.5E+3"))
+
+    test.case("and the text-through-a-context form")
+    test.assert_eq_str(shown(dectext.parse_in(deccontext.extended(), "Infinity")), "Infinity")
+    test.assert_eq_str(shown(dectext.parse_in(deccontext.extended(), "1.234567890123")), "1.23456789")
+    test.assert_eq_str(flags_of(dectext.parse_in(deccontext.extended(), "1.234567890123")), "inexact rounded")
+    test.assert_eq_str(shown(dectext.parse_in(deccontext.extended(), "sNaN")), "NaN")
+    test.assert_eq_str(flags_of(dectext.parse_in(deccontext.extended(), "sNaN")), "invalid_operation")
+    test.assert(str.contains(fault_text(dectext.parse_in(trapping_flag(deccontext.extended(), "invalid_operation"), "sNaN")),
+        "signalling"))
+    test.assert(str.contains(fault_text(dectext.parse_in(deccontext.extended(), "nope")), "not a numeric string"))
+
+@test
+fn test_the_total_order_and_its_tie_breaks() [io]
+    test.case("the magnitude order, infinity above every finite number and zero below it")
+    test.assert_eq(decnum.dn_cmp([0, 5], [5]), 0)
+    test.assert_eq(decnum.dn_cmp([5], [0, 5]), 0)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("Infinity"), parsed("Infinity")), 0)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("Infinity"), parsed("1")), 1)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("1"), parsed("Infinity")), -1)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("1E+2"), parsed("1")), 1)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("1"), parsed("1E+2")), -1)
+    test.assert_eq(deccompare.compare_total_magnitude(parsed("1"), parsed("2")), -1)
+
+    test.case("the total order separates the kinds, then the exponent within one")
+    test.assert_eq(deccompare.compare_total(parsed("1"), parsed("-1")), 1)
+    test.assert_eq(deccompare.compare_total(parsed("-1"), parsed("-2")), 1)
+    test.assert_eq(deccompare.compare_total(parsed("1.0"), parsed("1.00")), -1)
+    test.assert_eq(deccompare.compare_total(parsed("1.00"), parsed("1.0")), 1)
+    test.assert_eq(deccompare.compare_total(parsed("NaN12"), parsed("NaN7")), 1)
+    test.assert_eq(deccompare.compare_total(parsed("Infinity"), parsed("1")), 1)
+    test.assert_eq(deccompare.compare_total(parsed("-Infinity"), parsed("1")), -1)
+
+    test.case("the numeric order knows one infinity from the other")
+    let ctx = deccontext.extended()
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("Infinity"), parsed("Infinity"))), "0")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("-Infinity"), parsed("Infinity"))), "-1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("Infinity"), parsed("-Infinity"))), "1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("Infinity"), parsed("1"))), "1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("1"), parsed("Infinity"))), "-1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("1"), parsed("-Infinity"))), "1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("-Infinity"), parsed("1"))), "-1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("1"), parsed("-1"))), "1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("-2"), parsed("-1"))), "-1")
+    test.assert_eq_str(shown(deccompare.compare(ctx, parsed("1"), parsed("NaN"))), "NaN")
+
+@test
+fn test_the_extremum_tie_breaks() [io]
+    let ctx = deccontext.extended()
+    test.case("a minimum keeps the negative zero and a maximum the positive one")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("0"), parsed("-0"))), "-0")
+    test.assert_eq_str(shown(deccompare.max(ctx, parsed("0"), parsed("-0"))), "0")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("-0"), parsed("0"))), "-0")
+
+    test.case("equal values at different scales go by the exponent")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("1.0"), parsed("1.00"))), "1.00")
+    test.assert_eq_str(shown(deccompare.max(ctx, parsed("1.0"), parsed("1.00"))), "1.0")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("-1.0"), parsed("-1.00"))), "-1.0")
+
+    test.case("the magnitude forms fall back to the plain choice when the magnitudes tie")
+    test.assert_eq_str(shown(deccompare.min_magnitude(ctx, parsed("0"), parsed("0"))), "0")
+    test.assert_eq_str(shown(deccompare.max_magnitude(ctx, parsed("1"), parsed("-2"))), "-2")
+
+    test.case("and an infinity is the largest magnitude on either side")
+    test.assert_eq_str(shown(deccompare.min_magnitude(ctx, parsed("Infinity"), parsed("1"))), "1")
+    test.assert_eq_str(shown(deccompare.min_magnitude(ctx, parsed("1"), parsed("Infinity"))), "1")
+    test.assert_eq_str(shown(deccompare.max_magnitude(ctx, parsed("Infinity"), parsed("1"))), "Infinity")
+
+    test.case("an infinity is the answer itself, and a NaN beside a number is not there")
+    test.assert_eq_str(shown(deccompare.max(ctx, parsed("Infinity"), parsed("1"))), "Infinity")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("NaN"), parsed("NaN"))), "NaN")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("1"), parsed("NaN"))), "1")
+
+    test.case("a signalling NaN is quieted and flagged, and refused where invalid is trapped")
+    test.assert_eq_str(shown(deccompare.min(ctx, parsed("sNaN"), parsed("1"))), "NaN")
+    test.assert_eq_str(flags_of(deccompare.min(ctx, parsed("sNaN"), parsed("1"))), "invalid_operation")
+    test.assert(str.contains(fault_text(deccompare.min(trapping_flag(ctx, "invalid_operation"), parsed("sNaN"), parsed("1"))),
+        "signalling"))
+    test.assert_eq_str(flags_of(deccompare.max(ctx, parsed("1"), parsed("sNaN"))), "invalid_operation")
+
+    test.case("compare-signal raises invalid operation for any NaN")
+    test.assert_eq_str(shown(deccompare.compare_signal(ctx, parsed("sNaN"), parsed("1"))), "NaN")
+    test.assert_eq_str(flags_of(deccompare.compare_signal(ctx, parsed("sNaN"), parsed("1"))), "invalid_operation")
+    test.assert_eq_str(shown(deccompare.compare_signal(ctx, parsed("1"), parsed("2"))), "-1")
+    test.assert_eq_str(shown(deccompare.compare_signal(ctx, parsed("1"), parsed("NaN"))), "NaN")
+
+@test
+fn test_a_special_in_every_operation() [io]
+    let ctx = deccontext.extended()
+    test.case("quantize: a zero takes the pattern's exponent, and the infinities agree")
+    test.assert_eq_str(shown(decarith.quantize(ctx, parsed("0"), parsed("0.01"))), "0.00")
+    test.assert_eq_str(shown(decarith.quantize(ctx, parsed("Infinity"), parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.quantize(ctx, parsed("Infinity"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.quantize(ctx, parsed("NaN"), parsed("1"))), "NaN")
+
+    test.case("rescale and the integral forms")
+    test.assert_eq_str(shown(decarith.rescale(ctx, parsed("Infinity"), 0 - 2)), "NaN")
+    test.assert_eq_str(shown(decarith.rescale(ctx, parsed("NaN"), 0 - 2)), "NaN")
+    test.assert_eq_str(shown(decarith.round_to_integral_value(ctx, parsed("NaN"))), "NaN")
+    test.assert_eq_str(shown(decarith.round_to_integral_value(ctx, parsed("Infinity"))), "Infinity")
+
+    test.case("remainder: by an infinity, of an infinity, by zero, and past the precision")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("1"), parsed("3"))), "1")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("3"), parsed("Infinity"))), "3")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("Infinity"), parsed("3"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.remainder(ctx, parsed("Infinity"), parsed("3"))), "invalid_operation")
+    test.assert(str.contains(fault_text(decarith.remainder(trapping_flag(ctx, "invalid_operation"), parsed("Infinity"), parsed("3"))),
+        "infinity"))
+
+    test.case("a zero divisor is invalid operation here, not a division by zero")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("5"), parsed("0"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.remainder(ctx, parsed("5"), parsed("0"))), "invalid_operation")
+    test.assert_eq_str(fault_text(decarith.remainder(trapping_flag(ctx, "division_by_zero"), parsed("5"), parsed("0"))),
+        "no fault")
+
+    test.case("a quiet NaN passes through raising nothing, and a quotient too long is invalid")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("NaN"), parsed("3"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.remainder(ctx, parsed("NaN"), parsed("3"))), "")
+    test.assert_eq_str(shown(decarith.remainder(ctx, parsed("1E+20"), parsed("3"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.remainder(ctx, parsed("1E+20"), parsed("3"))), "invalid_operation")
+    test.assert(str.contains(fault_text(decarith.remainder(trapping_flag(ctx, "invalid_operation"), parsed("1E+20"), parsed("3"))),
+        "digits"))
+
+    test.case("the nearest remainder takes the even quotient on a tie")
+    // 7/2 and 5/2 are both exactly halfway.  A tie goes to the even
+    // quotient, and the residue of an even quotient carries the
+    // dividend's sign: 7 is 4*2 - 1, 5 is 2*2 + 1.
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("6"), parsed("2"))), "0")
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("7"), parsed("2"))), "-1")
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("5"), parsed("2"))), "1")
+
+    test.case("a residue past the halfway point takes the quotient one further out, and one inside it does not")
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("8"), parsed("3"))), "-1")
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("7"), parsed("3"))), "1")
+    test.assert_eq_str(shown(decarith.remainder_near(ctx, parsed("2"), parsed("5"))), "2")
+
+    test.case("divide-integer: 0/0, by zero, the two infinities, and past the precision")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("0"), parsed("0"))), "NaN")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("5"), parsed("0"))), "Infinity")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("Infinity"), parsed("Infinity"))), "NaN")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("Infinity"), parsed("2"))), "Infinity")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("2"), parsed("Infinity"))), "0")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("NaN"), parsed("2"))), "NaN")
+    test.assert_eq_str(shown(decarith.divide_integer(ctx, parsed("1E+20"), parsed("3"))), "NaN")
+
+    test.case("divide: the two infinities, and either infinity beside a finite number")
+    test.assert_eq_str(shown(decarith.divide(ctx, parsed("Infinity"), parsed("Infinity"))), "NaN")
+    test.assert_eq_str(shown(decarith.divide(ctx, parsed("Infinity"), parsed("2"))), "Infinity")
+    test.assert_eq_str(shown(decarith.divide(ctx, parsed("2"), parsed("Infinity"))), "0")
+    test.assert_eq_str(shown(decarith.divide(ctx, parsed("NaN"), parsed("2"))), "NaN")
+
+    test.case("multiply: an infinity by a zero from either side")
+    test.assert_eq_str(shown(decarith.multiply(ctx, parsed("Infinity"), parsed("0"))), "NaN")
+    test.assert_eq_str(shown(decarith.multiply(ctx, parsed("0"), parsed("Infinity"))), "NaN")
+    test.assert_eq_str(shown(decarith.multiply(ctx, parsed("Infinity"), parsed("-2"))), "-Infinity")
+    test.assert_eq_str(shown(decarith.multiply(ctx, parsed("NaN"), parsed("2"))), "NaN")
+
+    test.case("add and subtract: the infinities, and the zero a cancellation leaves")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("Infinity"), parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("Infinity"), parsed("-Infinity"))), "NaN")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("-Infinity"), parsed("1"))), "-Infinity")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("1"), parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("NaN"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.add(ctx, parsed("1"), parsed("-1"))), "0")
+    test.assert_eq_str(shown(decarith.add(deccontext.with_rounding(ctx, DecRoundFloor), parsed("1"), parsed("-1"))),
+        "-0")
+    test.assert_eq_str(shown(decarith.subtract(ctx, parsed("Infinity"), parsed("Infinity"))), "NaN")
+    test.assert_eq_str(shown(decarith.subtract(ctx, parsed("Infinity"), parsed("1"))), "Infinity")
+    test.assert_eq_str(shown(decarith.subtract(ctx, parsed("1"), parsed("Infinity"))), "-Infinity")
+    test.assert_eq_str(shown(decarith.subtract(ctx, parsed("NaN"), parsed("1"))), "NaN")
+
+    test.case("abs and plus quiet a NaN and drop the sign of an infinity")
+    test.assert_eq_str(shown(decarith.abs(ctx, parsed("NaN123"))), "NaN123")
+    test.assert_eq_str(shown(decarith.abs(ctx, parsed("-Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.abs(ctx, parsed("sNaN"))), "NaN")
+    test.assert_eq_str(flags_of(decarith.abs(ctx, parsed("sNaN"))), "invalid_operation")
+    test.assert(str.contains(fault_text(decarith.abs(trapping_flag(ctx, "invalid_operation"), parsed("sNaN"))),
+        "signalling"))
+    test.assert_eq_str(shown(decarith.plus(ctx, parsed("Infinity"))), "Infinity")
+    test.assert_eq_str(shown(decarith.plus(ctx, parsed("NaN"))), "NaN")
+
+    test.case("fused multiply and add: every NaN place, and the infinity rules")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("NaN"), parsed("1"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("1"), parsed("NaN"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("1"), parsed("1"), parsed("NaN"))), "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("Infinity"), parsed("0"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("0"), parsed("Infinity"), parsed("1"))), "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("Infinity"), parsed("1"), parsed("-Infinity"))),
+        "NaN")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("Infinity"), parsed("1"), parsed("2"))),
+        "Infinity")
+    test.assert_eq_str(shown(decarith.fused_multiply_add(ctx, parsed("2"), parsed("3"), parsed("Infinity"))),
+        "Infinity")
+
+    test.case("reduce: a NaN keeps its payload and an infinity passes through")
+    test.assert_eq_str(shown(decarith.reduce(ctx, parsed("NaN"))), "NaN")
+    test.assert_eq_str(shown(decarith.reduce(ctx, parsed("Infinity"))), "Infinity")
+
+@test
+fn test_the_conversion_to_and_from_a_float() [io]
+    let ctx = deccontext.extended()
+    test.case("a float's exact value, read off its bits")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(1152921504606846976.0)),
+        "1.152921504606846976E+26")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(0.0)), "0")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(math.nan)), "NaN")
+    test.assert_eq_str(dectext.to_sci_string(decconv.from_float_exact(math.infinity)), "Infinity")
+
+    test.case("the smallest subnormal float is a 751-digit decimal")
+    let sub = decconv.from_float_exact(5e-324)
+    test.assert_eq(decnum.digit_count(sub), 751)
+    test.assert_eq(decnum.exponent_of(sub), 0 - 1074)
+
+    test.case("rounding a float into a context reports what it lost")
+    test.assert_eq_str(shown(decconv.from_float_round(ctx, math.nan)), "NaN")
+    test.assert_eq_str(shown(decconv.from_float_round(ctx, math.infinity)), "Infinity")
+    test.assert_eq_str(shown(decconv.from_float_round(ctx, 0.1)), "0.100000000")
+    test.assert_eq_str(flags_of(decconv.from_float_round(ctx, 0.1)), "inexact rounded")
+
+    test.case("which decimals a float holds exactly")
+    test.assert(decconv.is_float_exact(parsed("0")))
+    test.assert(decconv.is_float_exact(parsed("0.5")))
+    test.assert(not decconv.is_float_exact(parsed("1E-999")))
+    test.assert(not decconv.is_float_exact(parsed("1E+999")))
+    test.assert(not decconv.is_float_exact(parsed("NaN")))
+
+    test.case("and comes back as itself")
+    test.assert_eq_str(float_shown(decconv.to_float(ctx, sub)), "5e-324")
+
+    test.case("to-float: the specials cross as themselves")
+    test.assert(math.is_nan(float_any(decconv.to_float(ctx, parsed("NaN")))))
+    test.assert(math.is_inf(float_any(decconv.to_float(ctx, parsed("Infinity")))))
+    test.assert(math.is_inf(float_any(decconv.to_float(ctx, parsed("-Infinity")))))
+    test.assert(float_any(decconv.to_float(ctx, parsed("-Infinity"))) < 0.0)
+    test.assert(math.is_inf(float_any(decconv.to_float(ctx, parsed("1E+999")))))
+    test.assert(math.is_inf(float_any(decconv.to_float(ctx, parsed("-1E+999")))))
+    test.assert(float_any(decconv.to_float(ctx, parsed("-1E+999"))) < 0.0)
+    test.assert_eq(float_any(decconv.to_float(ctx, parsed("1E-999"))), 0.0)
+
+    test.case("and a context that traps the loss refuses the conversion")
+    test.assert(str.contains(float_shown(decconv.to_float(trapping_flag(ctx, "overflow"), parsed("1E+999"))), "overflow"))
+    test.assert(str.contains(float_shown(decconv.to_float(trapping_flag(ctx, "underflow"), parsed("1E-999"))), "underflow"))
+    test.assert(str.contains(float_shown(decconv.to_float(trapping_flag(ctx, "inexact"), parsed("0.1"))), "inexact"))
+
+    test.case("to-int-exact answers the whole range of the machine's integer")
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("9223372036854775807"))), "9223372036854775807")
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("-9223372036854775807"))), "-9223372036854775807")
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("-9223372036854775808"))), "-9223372036854775808")
+
+    test.case("to-int-exact refuses a fraction, an infinity and a NaN, and reports the range")
+    test.assert(str.contains(int_shown(decconv.to_int_exact(parsed("0.05"))), "fractional"))
+    test.assert(str.contains(int_shown(decconv.to_int_exact(parsed("9223372036854775808"))), "overflow"))
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("0.00"))), "0")
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("2.00"))), "2")
+    test.assert_eq_str(int_shown(decconv.to_int_exact(parsed("-42"))), "-42")
+
+    test.case("and the rounding form answers the smallest integer the other way round")
+    test.assert_eq_str(int_shown(decconv.to_int_rounded(ctx, parsed("-9223372036854775808"))), "-9223372036854775808")
+    test.assert_eq_str(int_shown(decconv.to_int_rounded(ctx, parsed("0.05"))), "0")
+    test.assert_eq_str(int_shown(decconv.to_int_rounded(ctx, parsed("-5"))), "-5")
+    test.assert(str.contains(int_shown(decconv.to_int_rounded(ctx, parsed("NaN"))), "NaN"))
+    test.assert(str.contains(int_shown(decconv.to_int_rounded(ctx, parsed("1E+30"))), "overflow"))
+
+@test
+fn test_the_class_of_a_number() [io]
+    let ctx = deccontext.extended()
+    test.case("the class name carries the sign")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("Infinity")), "+Infinity")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("-Infinity")), "-Infinity")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("-0")), "-Zero")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("1E-1000008")), "+Subnormal")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("-1E-1000008")), "-Subnormal")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("-1")), "-Normal")
+    test.assert_eq_str(decnum.class_name(ctx, parsed("1")), "+Normal")
+
+    test.case("and normal and subnormal are not each other")
+    test.assert(not decnum.is_normal(ctx, parsed("Infinity")))
+    test.assert(not decnum.is_normal(ctx, parsed("0")))
+    test.assert(not decnum.is_normal(ctx, parsed("1E-1000008")))
+    test.assert(decnum.is_normal(ctx, parsed("1")))
+    test.assert(not decnum.is_subnormal(ctx, parsed("Infinity")))
+    test.assert(not decnum.is_subnormal(ctx, parsed("0")))
+    test.assert(not decnum.is_subnormal(ctx, parsed("1")))
+    test.assert(decnum.is_subnormal(ctx, parsed("1E-1000008")))
+
+@test
+fn test_the_guards_a_public_call_cannot_reach() [io]
+    // Each call below is a private helper given the one argument the
+    // operations never hand it.  A quotient shorter than the precision
+    // has nothing to discard, no float conversion flips a sign, and no
+    // operand makes a sum of equal magnitudes at the smallest exponent
+    // meet the engine after alignment — but each branch is a documented
+    // rule, so it is asserted here rather than excused.
+    let ctx = deccontext.extended()
+    test.case("the floor of a negative halving rounds away from zero")
+    test.assert_eq(decarith.da_floor_two(7), 3)
+    test.assert_eq(decarith.da_floor_two(0 - 1), -1)
+    test.assert_eq(decarith.da_floor_two(0 - 3), -2)
+    test.assert_eq(decarith.da_floor_two(0 - 4), -2)
+
+    test.case("a coefficient with no digits is not odd")
+    test.assert(not decarith.da_last_is_odd([]))
+    test.assert(decarith.da_last_is_odd([0, 3]))
+    test.assert(not decarith.da_last_is_odd([0, 4]))
+
+    test.case("only an odd exponent under a negative base keeps the sign")
+    test.assert_eq(decarith.da_power_sign(1, 3), 1)
+    test.assert_eq(decarith.da_power_sign(1, 4), 0)
+    test.assert_eq(decarith.da_power_sign(0, 3), 0)
+
+    test.case("an alignment takes the smaller exponent, whichever side it is on")
+    let (xa, xb, xe) = decarith.da_align([1], 5, [2], 3)
+    test.assert_eq_str(digits_txt(xa), "[1,0,0]")
+    test.assert_eq_str(digits_txt(xb), "[2]")
+    test.assert_eq(xe, 3)
+
+    test.case("a cancellation answers a zero with the sign of the mode")
+    test.assert_eq_str(shown(decarith.da_signed_sum(ctx, 0, [5], 1, [5], 0 - 1, "probe")), "0.0")
+    test.assert_eq_str(flags_of(decarith.da_signed_sum(ctx, 0, [5], 1, [5], 0 - 1, "probe")), "")
+    let floor_ctx = deccontext.with_rounding(ctx, DecRoundFloor)
+    test.assert_eq_str(shown(decarith.da_signed_sum(floor_ctx, 0, [5], 1, [5], 0 - 1, "probe")), "-0.0")
+
+    test.case("two infinities of one sign add, of opposite signs refuse")
+    test.assert_eq_str(shown(decarith.da_add_infinity(ctx, 1, 1, "probe")), "-Infinity")
+    test.assert_eq_str(shown(decarith.da_add_infinity(ctx, 0, 1, "probe")), "NaN")
+
+    test.case("a discard count floors at zero and rises to reach Etiny")
+    test.assert_eq(decarith.da_discard_count(ctx, [5], 0), 0)
+    test.assert_eq(decarith.da_discard_count(ctx, [9, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9], 0), 2)
+    test.assert_eq(decarith.da_discard_count(ctx, [5], 0 - 1000010), 3)
+
+    test.case("a discarded tail is a half only when it is a five and then zeros")
+    test.assert(decarith.da_tail_is_half([5, 0, 0], 3))
+    test.assert(decarith.da_tail_is_half([1, 5, 0], 2))
+    test.assert(not decarith.da_tail_is_half([5, 1], 2))
+    test.assert(not decarith.da_tail_is_half([5], 0))
+    test.assert(not decarith.da_tail_is_half([5], 2))
+
+    test.case("a quotient wanting fewer digits than the operand is computed at zero shift")
+    let (q, s, exact) = decarith.da_quotient([5, 1], [2], 0)
+    test.assert_eq_str(digits_txt(q), "[2,5]")
+    test.assert_eq(s, 0)
+    test.assert(not exact)
+
+    test.case("an unusable context is not rounded into a value")
+    let bad = deccontext.with_exponent_range(ctx, 5, 0)
+    test.assert(str.contains(fault_text(deccontext.dc_finalize(bad, 0, [1], 0, "probe")), "invalid context"))
+    test.assert(str.contains(fault_text(decarith.reduce(bad, parsed("5"))), "invalid context"))
+
+    test.case("the step falls back to the operand's own digits when the context is unusable")
+    let (s0, s1, s2) = decarith.da_to_context(bad, 1, [7, 8], 2)
+    test.assert_eq(s0, 1)
+    test.assert_eq_str(digits_txt(s1), "[7,8]")
+    test.assert_eq(s2, 2)
+
+    test.case("two non-zero values of different signs are not the same value")
+    test.assert(not decconv.dv_same_value(parsed("-1"), parsed("1")))
+    test.assert(decconv.dv_same_value(parsed("2.50"), parsed("2.5")))
+
+    test.case("a coefficient sum that carries into a new leading digit")
+    test.assert_eq_str(digits_txt(decnum.dn_add([9], [1])), "[1,0]")
+    test.assert_eq_str(digits_txt(decnum.dn_add([9, 9], [1])), "[1,0,0]")
+    test.assert_eq_str(digits_txt(decnum.dn_add([1, 2], [8])), "[2,0]")

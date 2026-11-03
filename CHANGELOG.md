@@ -135,6 +135,12 @@ and status table are gone.
   does not report a loss should not report half of one.
   `round_to_integral_exact` is the form that raises both.
 
+This release requires novo 0.23.0 or later.
+
+## 0.0.2 — 2026-10-25
+
+A file that names a sibling module's type, function or constant now has the `use` line for that module (E2033, E2003).  No signature and no behaviour changed.
+
 ## [0.0.1] — 2026-09-17
 
 **The interface, published before anyone implements it.** Every public

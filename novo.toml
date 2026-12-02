@@ -1,6 +1,6 @@
 [package]
 name        = "decimal-nv"
-version     = "0.1.0"
+version     = "0.1.1"
 description = "Arbitrary-precision decimal arithmetic to the General Decimal Arithmetic Specification: every operation takes a context that fixes the precision, the rounding mode and which of the eight conditions are trapped, and answers the value together with the flags it raised, so a rounded total is never mistaken for an exact one."
 license     = "Apache-2.0"
 
@@ -20,7 +20,7 @@ category    = "science"
 tags        = ["decimal", "money", "currency", "arbitrary-precision", "ieee-754", "rounding", "science"]
 repository  = "https://github.com/novolang/decimal-nv"
 maintainers = ["novo-lang"]
-novo        = ">= 0.23.0"
+novo        = ">= 0.26.10"
 
 # A library: no `main`, so `novo pkg build` type-checks and
 # effect-checks every module under `src/` and writes no binary.

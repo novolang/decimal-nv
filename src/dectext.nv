@@ -37,14 +37,6 @@ use decfault
 
 // ── private helpers ──────────────────────────────────────────────────
 
-// A byte folded to lower case, so that `Infinity` and `infinity` are
-// one word to the scanner.
-fn dt_fold(b: Int) -> Int
-    if b >= 65 and b <= 90
-        b + 32
-    else
-        b
-
 // Whether `word` is a prefix of `text` at byte `i`, ignoring case.
 fn dt_prefix(text: Str, i: Int, word: Str) -> Bool
     let n = str.len(text)
@@ -53,7 +45,8 @@ fn dt_prefix(text: Str, i: Int, word: Str) -> Bool
         return false
     var k = 0
     while k < w
-        if dt_fold(str.byte_at_or(text, i + k, 0)) != str.byte_at_or(word, k, 0)
+        // Lower case, so that `Infinity` and `infinity` are one word to the scanner.
+        if ascii.lower(str.byte_at_or(text, i + k, 0)) != str.byte_at_or(word, k, 0)
             return false
         k = k + 1
     true
